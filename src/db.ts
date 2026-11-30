@@ -9,23 +9,102 @@ import { log, warn } from "./debug";
 import { strHash } from "./dom-utils";
 import { UNKNOWN_UNAME } from "./comment-extractor";
 
+// ── 同步拉黑去重 ──
+
+/**
+ * 已同步到 B站的 UID 集合。
+ *
+ * 为什么需要：同一个人可能在不同视频、或同一视频的多条评论下反复被判违规，
+ * 没有去重就会对同一个 UID 反复调 x/relation/modify —— 既浪费关系链接口
+ * 的频率配额，也会把「重复拉黑」的错误码刷进控制台。
+ *
+ * 用 GM 存储而不是 IndexedDB，是为了不引入数据库版本迁移：这份数据只是
+ * 「别重复请求」的缓存，丢了最多多同步一次，不承担业务语义。
+ */
+const SYNCED_MIDS_KEY = "ruozhi-synced-mids";
+const SYNCED_MIDS_LIMIT = 3000;
+
+let syncedMids: Set<number> | null = null;
+
+function loadSyncedMids(): Set<number> {
+  if (syncedMids) return syncedMids;
+  const set = new Set<number>();
+  syncedMids = set;
+  try {
+    const raw = GM_getValue(SYNCED_MIDS_KEY, "");
+    if (raw) {
+      const arr: unknown = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        for (const v of arr) {
+          const n = typeof v === "number" ? v : parseInt(String(v), 10);
+          if (Number.isFinite(n) && n > 0) set.add(n);
+        }
+      }
+    }
+  } catch {
+    // 存储损坏就从空集合开始，不影响主流程
+  }
+  return set;
+}
+
+function persistSyncedMids(): void {
+  try {
+    const arr = Array.from(loadSyncedMids());
+    // 超过上限时丢弃最早的（Set 保持插入顺序）
+    const trimmed =
+      arr.length > SYNCED_MIDS_LIMIT
+        ? arr.slice(arr.length - SYNCED_MIDS_LIMIT)
+        : arr;
+    GM_setValue(SYNCED_MIDS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // GM 存储不可用时忽略：最坏情况只是多同步一次
+  }
+}
+
+/** 该 UID 是否已经同步拉黑过 */
+export function isSyncedToBilibili(mid: number): boolean {
+  return mid > 0 && loadSyncedMids().has(mid);
+}
+
+function markSyncedToBilibili(mid: number): void {
+  if (mid <= 0) return;
+  const set = loadSyncedMids();
+  if (set.has(mid)) return;
+  set.add(mid);
+  persistSyncedMids();
+}
+
+function unmarkSyncedToBilibili(mid: number): void {
+  if (mid <= 0) return;
+  const set = loadSyncedMids();
+  if (!set.delete(mid)) return;
+  persistSyncedMids();
+}
+
 /**
  * 同步拉黑到 B 站账号黑名单
  * @param mid 目标用户 UID
+ * @returns true=已同步（含「本来就同步过」），false=失败或被跳过
  */
-export async function syncBlockToBilibili(mid: number): Promise<void> {
-  if (!mid || mid <= 0) return;
+export async function syncBlockToBilibili(mid: number): Promise<boolean> {
+  if (!mid || mid <= 0) return false;
+
+  // 去重：同一个 UID 只请求一次
+  if (isSyncedToBilibili(mid)) {
+    log("[ruozhi-filter]", `UID ${mid} 已同步过，跳过重复请求`);
+    return true;
+  }
 
   const csrfMatch = document.cookie.match(/(?:^|;\s*)bili_jct=([^;]+)/);
   if (!csrfMatch) {
     console.warn("[ruozhi-filter] 未找到 bili_jct，可能未登录 B 站，跳过同步拉黑");
-    return;
+    return false;
   }
   const csrf = csrfMatch[1];
 
   const body = `fid=${mid}&act=5&re_src=11&csrf=${csrf}`;
 
-  return new Promise((resolve) => {
+  return new Promise<boolean>((resolve) => {
     GM_xmlhttpRequest({
       url: "https://api.bilibili.com/x/relation/modify",
       method: "POST",
@@ -39,18 +118,20 @@ export async function syncBlockToBilibili(mid: number): Promise<void> {
         try {
           const json = JSON.parse(res.responseText);
           if (json.code === 0) {
+            markSyncedToBilibili(mid);
             console.log(`[ruozhi-filter] 已同步拉黑 UID ${mid} 到 B 站`);
-          } else {
-            console.warn(`[ruozhi-filter] 同步拉黑失败: ${json.code} ${json.message}`);
+            resolve(true);
+            return;
           }
+          console.warn(`[ruozhi-filter] 同步拉黑失败: ${json.code} ${json.message}`);
         } catch {
           console.warn("[ruozhi-filter] 同步拉黑响应解析失败");
         }
-        resolve();
+        resolve(false);
       },
       onerror: () => {
         console.warn("[ruozhi-filter] 同步拉黑请求出错");
-        resolve();
+        resolve(false);
       },
     });
   });
@@ -86,6 +167,8 @@ export async function syncUnblockFromBilibili(mid: number): Promise<void> {
         try {
           const json = JSON.parse(res.responseText);
           if (json.code === 0) {
+            // 解除成功后清掉去重标记，之后再判违规仍可重新同步
+            unmarkSyncedToBilibili(mid);
             console.log(`[ruozhi-filter] 已同步解除 B站拉黑 UID ${mid}`);
           } else {
             console.warn(`[ruozhi-filter] 同步解除失败: ${json.code} ${json.message}`);

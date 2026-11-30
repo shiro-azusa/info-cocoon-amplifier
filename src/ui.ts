@@ -26,6 +26,7 @@ import {
   addToBlacklist,
   shouldSyncToBilibili,
   syncBlockToBilibili,
+  isSyncedToBilibili,
   shouldSyncUnblock,
   syncUnblockFromBilibili,
 } from "./db";
@@ -785,6 +786,7 @@ function buildPanelHTML(config: FilterConfig): string {
           <label style="${subChkRow}"><input type="checkbox" class="ruozhi-sync-sev" value="high" ${(config.syncBlockSeverities ?? []).includes("high") ? "checked" : ""} style="accent-color:${COLOR.accent}">严重</label>
           <label style="${subChkRow}"><input type="checkbox" class="ruozhi-sync-sev" value="block" ${(config.syncBlockSeverities ?? []).includes("block") ? "checked" : ""} style="accent-color:${COLOR.accent}">拉黑</label>
         </div>
+      </div>
       <div style="margin-top:12px;padding-top:12px;border-top:1px solid ${COLOR.border}">
         <label style="${chkRow}">
           <input id="ruozhi-sync-unblock" type="checkbox" ${cb(config.syncUnblock ?? false)} style="accent-color:${COLOR.accent}">
@@ -792,6 +794,9 @@ function buildPanelHTML(config: FilterConfig): string {
         </label>
         <div style="font-size:11px;color:${COLOR.muted};margin-left:24px;margin-top:2px">仅在手动点击「取消拉黑」或黑名单列表「移除」时生效，默认关闭</div>
       </div>
+      <div style="margin-top:12px;padding-top:12px;border-top:1px solid ${COLOR.border}">
+        <button id="ruozhi-sync-history" style="padding:7px 14px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.text};font-size:12px;cursor:pointer;font-family:${FONT}">补同步历史拉黑记录</button>
+        <div id="ruozhi-sync-history-hint" style="font-size:11px;color:${COLOR.muted};margin-top:6px">正在统计…</div>
       </div>
     </div>
 
@@ -1088,6 +1093,86 @@ function bindPanelEvents(
     const val = (root.querySelector("#ruozhi-sync-mode") as HTMLSelectElement)?.value;
     const row = root.querySelector("#ruozhi-sync-severities-row") as HTMLElement;
     if (row) row.style.display = val === "auto" ? "" : "none";
+  });
+
+  // 补同步历史记录：把本地黑名单里尚未同步到 B站 的用户逐个补发
+  // ★ 不去自动回补，必须用户显式点击：这是账号级操作，且要控制请求频率。
+  const syncHistoryBtn = root.querySelector(
+    "#ruozhi-sync-history",
+  ) as HTMLButtonElement | null;
+  const syncHistoryHint = root.querySelector(
+    "#ruozhi-sync-history-hint",
+  ) as HTMLElement | null;
+
+  const scanPendingSync = async (): Promise<{
+    records: number;
+    users: number;
+    pending: BlacklistRecord[];
+  }> => {
+    const all = await getAllBlacklist();
+    const seen = new Set<number>();
+    const pending: BlacklistRecord[] = [];
+    for (const r of all) {
+      if (r.mid <= 0 || seen.has(r.mid)) continue;
+      seen.add(r.mid);
+      if (!isSyncedToBilibili(r.mid)) pending.push(r);
+    }
+    return { records: all.length, users: seen.size, pending };
+  };
+
+  const refreshSyncHint = async (): Promise<void> => {
+    if (!syncHistoryHint) return;
+    try {
+      const { records, users, pending } = await scanPendingSync();
+      syncHistoryHint.textContent = `本地黑名单 ${records} 条（${users} 个用户），其中 ${pending.length} 个用户尚未同步到 B站`;
+    } catch {
+      syncHistoryHint.textContent = "统计失败，仍可点击按钮尝试";
+    }
+  };
+
+  if (syncHistoryHint) void refreshSyncHint();
+
+  syncHistoryBtn?.addEventListener("click", async () => {
+    const mode = (root.querySelector("#ruozhi-sync-mode") as HTMLSelectElement)
+      ?.value;
+    if (!mode || mode === "off") {
+      showToast("请先把同步模式设置为「手动」或以上", 2600);
+      return;
+    }
+
+    let pending: BlacklistRecord[] = [];
+    try {
+      pending = (await scanPendingSync()).pending;
+    } catch {
+      showToast("读取本地黑名单失败", 2400);
+      return;
+    }
+    if (pending.length === 0) {
+      showToast("没有需要补同步的用户", 2000);
+      return;
+    }
+
+    const ok = window.confirm(
+      `将向 B站 补同步 ${pending.length} 个用户的拉黑记录。\n\n` +
+        `这是账号级操作，可在 B站网页端手动撤销。\n请求间隔 350ms 以避免触发频率限制。`,
+    );
+    if (!ok) return;
+
+    const label = syncHistoryBtn.textContent ?? "补同步历史拉黑记录";
+    syncHistoryBtn.disabled = true;
+    let done = 0;
+    for (let i = 0; i < pending.length; i++) {
+      syncHistoryBtn.textContent = `同步中 ${i + 1}/${pending.length}…`;
+      // eslint-disable-next-line no-await-in-loop
+      if (await syncBlockToBilibili(pending[i].mid)) done++;
+      // 间隔一下，B站的关系链接口对短时间批量很敏感
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    syncHistoryBtn.disabled = false;
+    syncHistoryBtn.textContent = label;
+    showToast(`补同步完成：成功 ${done} / ${pending.length}`, 3200);
+    void refreshSyncHint();
   });
 
 

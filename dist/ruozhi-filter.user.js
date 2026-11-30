@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.2
+// @version      0.6.3
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -1650,12 +1650,62 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       return null;
     }
   }
+  const SYNCED_MIDS_KEY = "ruozhi-synced-mids";
+  const SYNCED_MIDS_LIMIT = 3e3;
+  let syncedMids = null;
+  function loadSyncedMids() {
+    if (syncedMids) return syncedMids;
+    const set = /* @__PURE__ */ new Set();
+    syncedMids = set;
+    try {
+      const raw = GM_getValue(SYNCED_MIDS_KEY, "");
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          for (const v of arr) {
+            const n = typeof v === "number" ? v : parseInt(String(v), 10);
+            if (Number.isFinite(n) && n > 0) set.add(n);
+          }
+        }
+      }
+    } catch {
+    }
+    return set;
+  }
+  function persistSyncedMids() {
+    try {
+      const arr = Array.from(loadSyncedMids());
+      const trimmed = arr.length > SYNCED_MIDS_LIMIT ? arr.slice(arr.length - SYNCED_MIDS_LIMIT) : arr;
+      GM_setValue(SYNCED_MIDS_KEY, JSON.stringify(trimmed));
+    } catch {
+    }
+  }
+  function isSyncedToBilibili(mid) {
+    return mid > 0 && loadSyncedMids().has(mid);
+  }
+  function markSyncedToBilibili(mid) {
+    if (mid <= 0) return;
+    const set = loadSyncedMids();
+    if (set.has(mid)) return;
+    set.add(mid);
+    persistSyncedMids();
+  }
+  function unmarkSyncedToBilibili(mid) {
+    if (mid <= 0) return;
+    const set = loadSyncedMids();
+    if (!set.delete(mid)) return;
+    persistSyncedMids();
+  }
   async function syncBlockToBilibili(mid) {
-    if (!mid || mid <= 0) return;
+    if (!mid || mid <= 0) return false;
+    if (isSyncedToBilibili(mid)) {
+      log("[ruozhi-filter]", `UID ${mid} 已同步过，跳过重复请求`);
+      return true;
+    }
     const csrfMatch = document.cookie.match(/(?:^|;\s*)bili_jct=([^;]+)/);
     if (!csrfMatch) {
       console.warn("[ruozhi-filter] 未找到 bili_jct，可能未登录 B 站，跳过同步拉黑");
-      return;
+      return false;
     }
     const csrf = csrfMatch[1];
     const body = `fid=${mid}&act=5&re_src=11&csrf=${csrf}`;
@@ -1673,18 +1723,20 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           try {
             const json = JSON.parse(res.responseText);
             if (json.code === 0) {
+              markSyncedToBilibili(mid);
               console.log(`[ruozhi-filter] 已同步拉黑 UID ${mid} 到 B 站`);
-            } else {
-              console.warn(`[ruozhi-filter] 同步拉黑失败: ${json.code} ${json.message}`);
+              resolve(true);
+              return;
             }
+            console.warn(`[ruozhi-filter] 同步拉黑失败: ${json.code} ${json.message}`);
           } catch {
             console.warn("[ruozhi-filter] 同步拉黑响应解析失败");
           }
-          resolve();
+          resolve(false);
         },
         onerror: () => {
           console.warn("[ruozhi-filter] 同步拉黑请求出错");
-          resolve();
+          resolve(false);
         }
       });
     });
@@ -1712,6 +1764,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           try {
             const json = JSON.parse(res.responseText);
             if (json.code === 0) {
+              unmarkSyncedToBilibili(mid);
               console.log(`[ruozhi-filter] 已同步解除 B站拉黑 UID ${mid}`);
             } else {
               console.warn(`[ruozhi-filter] 同步解除失败: ${json.code} ${json.message}`);
@@ -3501,6 +3554,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           <label style="${subChkRow}"><input type="checkbox" class="ruozhi-sync-sev" value="high" ${(config.syncBlockSeverities ?? []).includes("high") ? "checked" : ""} style="accent-color:${COLOR.accent}">严重</label>
           <label style="${subChkRow}"><input type="checkbox" class="ruozhi-sync-sev" value="block" ${(config.syncBlockSeverities ?? []).includes("block") ? "checked" : ""} style="accent-color:${COLOR.accent}">拉黑</label>
         </div>
+      </div>
       <div style="margin-top:12px;padding-top:12px;border-top:1px solid ${COLOR.border}">
         <label style="${chkRow}">
           <input id="ruozhi-sync-unblock" type="checkbox" ${cb(config.syncUnblock ?? false)} style="accent-color:${COLOR.accent}">
@@ -3508,6 +3562,9 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         </label>
         <div style="font-size:11px;color:${COLOR.muted};margin-left:24px;margin-top:2px">仅在手动点击「取消拉黑」或黑名单列表「移除」时生效，默认关闭</div>
       </div>
+      <div style="margin-top:12px;padding-top:12px;border-top:1px solid ${COLOR.border}">
+        <button id="ruozhi-sync-history" style="padding:7px 14px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.text};font-size:12px;cursor:pointer;font-family:${FONT}">补同步历史拉黑记录</button>
+        <div id="ruozhi-sync-history-hint" style="font-size:11px;color:${COLOR.muted};margin-top:6px">正在统计…</div>
       </div>
     </div>
 
@@ -3725,6 +3782,71 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       const val = (_a2 = root.querySelector("#ruozhi-sync-mode")) == null ? void 0 : _a2.value;
       const row = root.querySelector("#ruozhi-sync-severities-row");
       if (row) row.style.display = val === "auto" ? "" : "none";
+    });
+    const syncHistoryBtn = root.querySelector(
+      "#ruozhi-sync-history"
+    );
+    const syncHistoryHint = root.querySelector(
+      "#ruozhi-sync-history-hint"
+    );
+    const scanPendingSync = async () => {
+      const all = await getAllBlacklist();
+      const seen = /* @__PURE__ */ new Set();
+      const pending = [];
+      for (const r of all) {
+        if (r.mid <= 0 || seen.has(r.mid)) continue;
+        seen.add(r.mid);
+        if (!isSyncedToBilibili(r.mid)) pending.push(r);
+      }
+      return { records: all.length, users: seen.size, pending };
+    };
+    const refreshSyncHint = async () => {
+      if (!syncHistoryHint) return;
+      try {
+        const { records, users, pending } = await scanPendingSync();
+        syncHistoryHint.textContent = `本地黑名单 ${records} 条（${users} 个用户），其中 ${pending.length} 个用户尚未同步到 B站`;
+      } catch {
+        syncHistoryHint.textContent = "统计失败，仍可点击按钮尝试";
+      }
+    };
+    if (syncHistoryHint) void refreshSyncHint();
+    syncHistoryBtn == null ? void 0 : syncHistoryBtn.addEventListener("click", async () => {
+      var _a2;
+      const mode = (_a2 = root.querySelector("#ruozhi-sync-mode")) == null ? void 0 : _a2.value;
+      if (!mode || mode === "off") {
+        showToast("请先把同步模式设置为「手动」或以上", 2600);
+        return;
+      }
+      let pending = [];
+      try {
+        pending = (await scanPendingSync()).pending;
+      } catch {
+        showToast("读取本地黑名单失败", 2400);
+        return;
+      }
+      if (pending.length === 0) {
+        showToast("没有需要补同步的用户", 2e3);
+        return;
+      }
+      const ok = window.confirm(
+        `将向 B站 补同步 ${pending.length} 个用户的拉黑记录。
+
+这是账号级操作，可在 B站网页端手动撤销。
+请求间隔 350ms 以避免触发频率限制。`
+      );
+      if (!ok) return;
+      const label = syncHistoryBtn.textContent ?? "补同步历史拉黑记录";
+      syncHistoryBtn.disabled = true;
+      let done = 0;
+      for (let i = 0; i < pending.length; i++) {
+        syncHistoryBtn.textContent = `同步中 ${i + 1}/${pending.length}…`;
+        if (await syncBlockToBilibili(pending[i].mid)) done++;
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      syncHistoryBtn.disabled = false;
+      syncHistoryBtn.textContent = label;
+      showToast(`补同步完成：成功 ${done} / ${pending.length}`, 3200);
+      void refreshSyncHint();
     });
     (_e = root.querySelector("#ruozhi-enable-bl")) == null ? void 0 : _e.addEventListener("change", () => {
       var _a2;
