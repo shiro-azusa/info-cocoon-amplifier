@@ -798,6 +798,10 @@ function buildPanelHTML(config: FilterConfig): string {
         <button id="ruozhi-sync-history" style="padding:7px 14px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.text};font-size:12px;cursor:pointer;font-family:${FONT}">补同步历史拉黑记录</button>
         <div id="ruozhi-sync-history-hint" style="font-size:11px;color:${COLOR.muted};margin-top:6px">正在统计…</div>
       </div>
+      <div style="margin-top:12px;padding-top:12px;border-top:1px solid ${COLOR.border}">
+        <button id="ruozhi-sync-page" style="padding:7px 14px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.text};font-size:12px;cursor:pointer;font-family:${FONT}">一键拉黑本页被折叠评论的发送者</button>
+        <div id="ruozhi-sync-page-hint" style="font-size:11px;color:${COLOR.muted};margin-top:6px">正在统计…</div>
+      </div>
     </div>
 
     <!-- 请求内容卡片 -->
@@ -1173,6 +1177,85 @@ function bindPanelEvents(
     syncHistoryBtn.textContent = label;
     showToast(`补同步完成：成功 ${done} / ${pending.length}`, 3200);
     void refreshSyncHint();
+  });
+
+  // 一键拉黑本页被折叠评论的发送者（遵循「触发同步的等级」）
+  const syncPageBtn = root.querySelector(
+    "#ruozhi-sync-page",
+  ) as HTMLButtonElement | null;
+  const syncPageHint = root.querySelector(
+    "#ruozhi-sync-page-hint",
+  ) as HTMLElement | null;
+
+  const scanPageFolded = (): {
+    total: number;
+    users: number;
+    rows: { mid: number; uname: string; severity: string }[];
+  } => {
+    const nodes = document.querySelectorAll<HTMLElement>("[data-ruozhi-mid]");
+    const seen = new Set<number>();
+    const rows: { mid: number; uname: string; severity: string }[] = [];
+    for (const el of nodes) {
+      const mid = parseInt(el.dataset.ruozhiMid ?? "0", 10);
+      const severity = el.dataset.ruozhiSeverity ?? "";
+      if (mid <= 0 || seen.has(mid)) continue;
+      seen.add(mid);
+      // 关键：按「触发同步的等级」过滤，和 AI 自动同步走同一套判定
+      if (!shouldSyncToBilibili(severity as AIVerdict["severity"], "auto")) {
+        continue;
+      }
+      rows.push({ mid, uname: el.dataset.ruozhiUname ?? "", severity });
+    }
+    return { total: nodes.length, users: seen.size, rows };
+  };
+
+  const refreshPageHint = (): void => {
+    if (!syncPageHint) return;
+    const { total, users, rows } = scanPageFolded();
+    syncPageHint.textContent = `本页已折叠 ${total} 条（${users} 个用户），其中 ${rows.length} 个符合当前同步等级`;
+  };
+
+  if (syncPageHint) refreshPageHint();
+
+  syncPageBtn?.addEventListener("click", async () => {
+    const mode = (root.querySelector("#ruozhi-sync-mode") as HTMLSelectElement)
+      ?.value;
+    if (mode === "off") {
+      showToast("请先把同步模式设置为「自动」或「极严格」", 2600);
+      return;
+    }
+    if (mode === "manual") {
+      showToast("「手动」模式不会同步 AI 判定，请改用「自动」或「极严格」", 3200);
+      return;
+    }
+
+    const { rows } = scanPageFolded();
+    if (rows.length === 0) {
+      showToast("本页没有符合当前同步等级的折叠评论", 2200);
+      return;
+    }
+
+    const ok = window.confirm(
+      `将拉黑本页 ${rows.length} 个符合等级的折叠评论发送者。\n\n` +
+        `这是账号级操作，可在 B站网页端手动撤销。\n请求间隔 350ms。`,
+    );
+    if (!ok) return;
+
+    const label =
+      syncPageBtn.textContent ?? "一键拉黑本页被折叠评论的发送者";
+    syncPageBtn.disabled = true;
+    let done = 0;
+    for (let i = 0; i < rows.length; i++) {
+      syncPageBtn.textContent = `拉黑中 ${i + 1}/${rows.length}…`;
+      // eslint-disable-next-line no-await-in-loop
+      if (await syncBlockToBilibili(rows[i].mid)) done++;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    syncPageBtn.disabled = false;
+    syncPageBtn.textContent = label;
+    showToast(`拉黑完成：成功 ${done} / ${rows.length}`, 3200);
+    refreshPageHint();
   });
 
 
@@ -2001,6 +2084,12 @@ export function foldEl(
     el.parentNode?.insertBefore(origElDiv, el);
     (el as HTMLElement).style.display = "none";
 
+    // ★ 把 mid / severity 记在折叠条上，供「一键拉黑本页被折叠评论的发送者」
+    //   在点击时读取：这样才能按「触发同步的等级」过滤。
+    foldElDiv.dataset.ruozhiMid = String(info.mid || "");
+    foldElDiv.dataset.ruozhiSeverity = verdict.severity;
+    foldElDiv.dataset.ruozhiUname = info.uname;
+
     // clean 模式：隐藏原评论上的拉黑/举报按钮（它们在 fold wrapper 之外）
     if (style === "clean") {
       const btns = (el as any).__ruozhiBtns as HTMLElement[] | undefined;
@@ -2135,9 +2224,19 @@ export function foldEl(
   }
 }
 
-export function hideEl(el: Element): boolean {
+export function hideEl(
+  el: Element,
+  meta?: { mid: number; severity: string; uname?: string },
+): boolean {
   try {
     (el as HTMLElement).style.display = "none";
+    // 记录 meta 到元素上，供「一键拉黑本页被折叠评论的发送者」读取
+    if (meta) {
+      const h = el as HTMLElement;
+      h.dataset.ruozhiMid = String(meta.mid || "");
+      h.dataset.ruozhiSeverity = meta.severity;
+      if (meta.uname) h.dataset.ruozhiUname = meta.uname;
+    }
     // 同时隐藏已注入的举报/拉黑按钮
     const btns = (el as any).__ruozhiBtns as HTMLElement[] | undefined;
     if (btns) {
@@ -2307,7 +2406,7 @@ export function injectManualBlacklistButton(
       log(TAG, `Manual block: ${info.uname}`);
 
       if (config.foldMode === "none") {
-        hideEl(el);
+        hideEl(el, { mid: info.mid, severity: "block", uname: info.uname });
       } else {
         foldEl(
           el,

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.3
+// @version      0.6.4
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -2746,7 +2746,12 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         if (blRecord) {
           scannedRpids.add(info.rpid);
           found++;
-          if (config.foldMode === "none") hideEl(info.el);
+          if (config.foldMode === "none")
+            hideEl(info.el, {
+              mid: info.mid,
+              severity: blRecord.severity,
+              uname: info.uname
+            });
           else
             foldEl(
               info.el,
@@ -2769,7 +2774,12 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         if (cached && cached.violation) {
           scannedRpids.add(info.rpid);
           found++;
-          if (config.foldMode === "none") hideEl(info.el);
+          if (config.foldMode === "none")
+            hideEl(info.el, {
+              mid: info.mid,
+              severity: cached.severity,
+              uname: info.uname
+            });
           else
             foldEl(
               info.el,
@@ -2786,7 +2796,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       if (config.prefilterAtOnly && isAtOnlyComment(info.message)) {
         scannedRpids.add(info.rpid);
         found++;
-        if (config.foldMode === "none") hideEl(info.el);
+        if (config.foldMode === "none")
+          hideEl(info.el, { mid: info.mid, severity: "low", uname: info.uname });
         else
           foldEl(
             info.el,
@@ -2849,7 +2860,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         for (const [rpid, v] of result.violations) {
           const p = batch.find((x) => x.rpid === rpid);
           if (!p) continue;
-          if (config.foldMode === "none" ? hideEl(p.el) : foldEl(p.el, p, v, config.foldMode))
+          if (config.foldMode === "none" ? hideEl(p.el, { mid: p.mid, severity: v.severity, uname: p.uname }) : foldEl(p.el, p, v, config.foldMode))
             cleaned++;
         }
         try {
@@ -3566,6 +3577,10 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         <button id="ruozhi-sync-history" style="padding:7px 14px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.text};font-size:12px;cursor:pointer;font-family:${FONT}">补同步历史拉黑记录</button>
         <div id="ruozhi-sync-history-hint" style="font-size:11px;color:${COLOR.muted};margin-top:6px">正在统计…</div>
       </div>
+      <div style="margin-top:12px;padding-top:12px;border-top:1px solid ${COLOR.border}">
+        <button id="ruozhi-sync-page" style="padding:7px 14px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.text};font-size:12px;cursor:pointer;font-family:${FONT}">一键拉黑本页被折叠评论的发送者</button>
+        <div id="ruozhi-sync-page-hint" style="font-size:11px;color:${COLOR.muted};margin-top:6px">正在统计…</div>
+      </div>
     </div>
 
     <!-- 请求内容卡片 -->
@@ -3847,6 +3862,70 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       syncHistoryBtn.textContent = label;
       showToast(`补同步完成：成功 ${done} / ${pending.length}`, 3200);
       void refreshSyncHint();
+    });
+    const syncPageBtn = root.querySelector(
+      "#ruozhi-sync-page"
+    );
+    const syncPageHint = root.querySelector(
+      "#ruozhi-sync-page-hint"
+    );
+    const scanPageFolded = () => {
+      const nodes = document.querySelectorAll("[data-ruozhi-mid]");
+      const seen = /* @__PURE__ */ new Set();
+      const rows = [];
+      for (const el of nodes) {
+        const mid = parseInt(el.dataset.ruozhiMid ?? "0", 10);
+        const severity = el.dataset.ruozhiSeverity ?? "";
+        if (mid <= 0 || seen.has(mid)) continue;
+        seen.add(mid);
+        if (!shouldSyncToBilibili(severity, "auto")) {
+          continue;
+        }
+        rows.push({ mid, uname: el.dataset.ruozhiUname ?? "", severity });
+      }
+      return { total: nodes.length, users: seen.size, rows };
+    };
+    const refreshPageHint = () => {
+      if (!syncPageHint) return;
+      const { total, users, rows } = scanPageFolded();
+      syncPageHint.textContent = `本页已折叠 ${total} 条（${users} 个用户），其中 ${rows.length} 个符合当前同步等级`;
+    };
+    if (syncPageHint) refreshPageHint();
+    syncPageBtn == null ? void 0 : syncPageBtn.addEventListener("click", async () => {
+      var _a2;
+      const mode = (_a2 = root.querySelector("#ruozhi-sync-mode")) == null ? void 0 : _a2.value;
+      if (mode === "off") {
+        showToast("请先把同步模式设置为「自动」或「极严格」", 2600);
+        return;
+      }
+      if (mode === "manual") {
+        showToast("「手动」模式不会同步 AI 判定，请改用「自动」或「极严格」", 3200);
+        return;
+      }
+      const { rows } = scanPageFolded();
+      if (rows.length === 0) {
+        showToast("本页没有符合当前同步等级的折叠评论", 2200);
+        return;
+      }
+      const ok = window.confirm(
+        `将拉黑本页 ${rows.length} 个符合等级的折叠评论发送者。
+
+这是账号级操作，可在 B站网页端手动撤销。
+请求间隔 350ms。`
+      );
+      if (!ok) return;
+      const label = syncPageBtn.textContent ?? "一键拉黑本页被折叠评论的发送者";
+      syncPageBtn.disabled = true;
+      let done = 0;
+      for (let i = 0; i < rows.length; i++) {
+        syncPageBtn.textContent = `拉黑中 ${i + 1}/${rows.length}…`;
+        if (await syncBlockToBilibili(rows[i].mid)) done++;
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      syncPageBtn.disabled = false;
+      syncPageBtn.textContent = label;
+      showToast(`拉黑完成：成功 ${done} / ${rows.length}`, 3200);
+      refreshPageHint();
     });
     (_e = root.querySelector("#ruozhi-enable-bl")) == null ? void 0 : _e.addEventListener("change", () => {
       var _a2;
@@ -4480,6 +4559,9 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       (_a = el.parentNode) == null ? void 0 : _a.insertBefore(foldElDiv, el);
       (_b = el.parentNode) == null ? void 0 : _b.insertBefore(origElDiv, el);
       el.style.display = "none";
+      foldElDiv.dataset.ruozhiMid = String(info.mid || "");
+      foldElDiv.dataset.ruozhiSeverity = verdict.severity;
+      foldElDiv.dataset.ruozhiUname = info.uname;
       if (style === "clean") {
         const btns = el.__ruozhiBtns;
         if (btns) {
@@ -4591,9 +4673,15 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       return false;
     }
   }
-  function hideEl(el) {
+  function hideEl(el, meta) {
     try {
       el.style.display = "none";
+      if (meta) {
+        const h = el;
+        h.dataset.ruozhiMid = String(meta.mid || "");
+        h.dataset.ruozhiSeverity = meta.severity;
+        if (meta.uname) h.dataset.ruozhiUname = meta.uname;
+      }
       const btns = el.__ruozhiBtns;
       if (btns) {
         for (const btn of btns) btn.style.display = "none";
@@ -4728,7 +4816,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         });
         log(TAG$2, `Manual block: ${info.uname}`);
         if (config.foldMode === "none") {
-          hideEl(el);
+          hideEl(el, { mid: info.mid, severity: "block", uname: info.uname });
         } else {
           foldEl(
             el,

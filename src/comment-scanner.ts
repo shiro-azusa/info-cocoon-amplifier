@@ -109,7 +109,12 @@ function scanPage(): void {
       if (blRecord) {
         scannedRpids.add(info.rpid);
         found++;
-        if (config.foldMode === "none") hideEl(info.el);
+        if (config.foldMode === "none")
+          hideEl(info.el, {
+            mid: info.mid,
+            severity: blRecord.severity,
+            uname: info.uname,
+          });
         else
           foldEl(
             info.el,
@@ -135,7 +140,12 @@ function scanPage(): void {
       if (cached && cached.violation) {
         scannedRpids.add(info.rpid);
         found++;
-        if (config.foldMode === "none") hideEl(info.el);
+        if (config.foldMode === "none")
+          hideEl(info.el, {
+            mid: info.mid,
+            severity: cached.severity,
+            uname: info.uname,
+          });
         else
           foldEl(
             info.el,
@@ -155,7 +165,8 @@ function scanPage(): void {
     if (config.prefilterAtOnly && isAtOnlyComment(info.message)) {
       scannedRpids.add(info.rpid);
       found++;
-      if (config.foldMode === "none") hideEl(info.el);
+      if (config.foldMode === "none")
+        hideEl(info.el, { mid: info.mid, severity: "low", uname: info.uname });
       else
         foldEl(
           info.el,
@@ -239,7 +250,7 @@ async function flushBatch(): Promise<void> {
         if (!p) continue;
         if (
           config.foldMode === "none"
-            ? hideEl(p.el)
+            ? hideEl(p.el, { mid: p.mid, severity: v.severity, uname: p.uname })
             : foldEl(p.el, p, v, config.foldMode)
         )
           cleaned++;
