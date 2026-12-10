@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.4
+// @version      0.6.5
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -1147,7 +1147,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     }
   }
   async function refineProfileNow() {
-    return _refineProfile(false);
+    await _refineProfile(false);
   }
   async function forceRefineProfile() {
     return _refineProfile(true);
@@ -1156,29 +1156,36 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     var _a, _b, _c;
     if (!force && !shouldRefineProfile()) {
       log(TAG$8, "refineProfile: 未达阈值，跳过");
-      return;
+      return { ok: false, reason: "未达到自动更新阈值" };
     }
     const config = getConfig();
     if (!config.apiKey && getPreset(config).needsAuth) {
       warn(TAG$8, " 画像更新跳过: 未配置API Key");
-      return;
+      return { ok: false, reason: "未配置 API Key" };
     }
     const records = config.learningCorrections;
     if (!Array.isArray(records) || records.length === 0) {
       warn(TAG$8, " 画像更新跳过: 无学习记录");
-      return;
+      return {
+        ok: false,
+        reason: "没有学习记录，先做几次「取消拉黑」或「手动拉黑」"
+      };
     }
     const savedCount = config.lastRefinedCount;
     if (force) {
       config.lastRefinedCount = 0;
     }
-    const instruction = buildRefinementInstruction();
-    if (force) {
-      config.lastRefinedCount = savedCount;
+    let instruction = "";
+    try {
+      instruction = buildRefinementInstruction();
+    } finally {
+      if (force) {
+        config.lastRefinedCount = savedCount;
+      }
     }
     if (!instruction) {
       warn(TAG$8, " 画像更新跳过: 无更新指令");
-      return;
+      return { ok: false, reason: "无法构建画像更新指令" };
     }
     log(
       TAG$8,
@@ -1211,36 +1218,59 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           `Profile update API error ${response.status}:`,
           errText.slice(0, 300)
         );
-        return;
+        const brief = errText.replace(/\s+/g, " ").trim().slice(0, 80);
+        return {
+          ok: false,
+          reason: `API 返回 HTTP ${response.status}${brief ? `：${brief}` : ""}`
+        };
       }
       const data = await response.json();
       log(TAG$8, "画像更新 原始响应:", JSON.stringify(data).slice(0, 500));
       const content = (_c = (_b = (_a = data.choices) == null ? void 0 : _a[0]) == null ? void 0 : _b.message) == null ? void 0 : _c.content;
-      console.log(TAG$8, "画像更新 DeepSeek 返回内容:", content);
+      log(TAG$8, "画像更新 返回内容:", content);
       if (!content) {
         warn(
           TAG$8,
           " 画像更新: AI 返回空内容, raw choices:",
           JSON.stringify(data.choices).slice(0, 300)
         );
-        return;
+        return { ok: false, reason: "AI 返回了空内容" };
       }
       let jsonStr = content.trim();
       if (jsonStr.startsWith("```json")) jsonStr = jsonStr.slice(7);
       if (jsonStr.startsWith("```")) jsonStr = jsonStr.slice(3);
       if (jsonStr.endsWith("```")) jsonStr = jsonStr.slice(0, -3);
       jsonStr = jsonStr.trim();
-      const parsed = JSON.parse(jsonStr);
-      if (parsed.refinedProfile && typeof parsed.refinedProfile === "string") {
-        applyRefinedProfile(parsed.refinedProfile);
-      } else {
-        warn(TAG$8, " 画像更新: 未收到 refinedProfile 字段");
+      let parsed;
+      try {
+        parsed = JSON.parse(jsonStr);
+      } catch {
+        console.error(TAG$8, "画像更新: 响应不是合法 JSON", jsonStr.slice(0, 200));
+        return { ok: false, reason: "AI 返回的不是合法 JSON" };
       }
+      const profileText = parsed.refinedProfile;
+      if (typeof profileText === "string" && profileText.trim().length >= 10) {
+        applyRefinedProfile(profileText);
+        return { ok: true, chars: profileText.trim().length };
+      }
+      warn(TAG$8, " 画像更新: 未收到有效的 refinedProfile 字段");
+      return {
+        ok: false,
+        reason: "AI 响应缺少 refinedProfile 字段（或内容过短）"
+      };
     } catch (err) {
       console.error(TAG$8, "Profile update failed:", err);
       if (err instanceof GMFetchError && err.isConnectRefused) {
         showConnectPrompt(err.hostname);
+        return {
+          ok: false,
+          reason: `无法连接 ${err.hostname}（需在 Tampermonkey 中授权）`
+        };
       }
+      return {
+        ok: false,
+        reason: `请求失败：${err instanceof Error ? err.message : String(err)}`
+      };
     }
   }
   const instanceOfAny = (object, constructors) => constructors.some((c) => object instanceof c);
@@ -4475,15 +4505,29 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     }
     if (profileRegenBtn) {
       profileRegenBtn.addEventListener("click", async () => {
-        profileRegenBtn.textContent = "生成中…";
-        profileRegenBtn.style.pointerEvents = "none";
+        const btn = profileRegenBtn;
+        const original = btn.textContent ?? "重新生成";
+        btn.textContent = "生成中…";
+        btn.style.pointerEvents = "none";
         try {
-          await forceRefineProfile();
-          refreshLearningPanel(container);
-        } catch {
+          const res = await forceRefineProfile();
+          if (res.ok) {
+            showToast(`画像已重新生成（${res.chars ?? 0} 字）`, 2600);
+            refreshLearningPanel(container);
+          } else {
+            showToast(
+              `画像生成失败：${res.reason ?? "未知原因"}`,
+              5e3
+            );
+          }
+        } catch (err) {
+          showToast(
+            `画像生成失败：${err instanceof Error ? err.message : String(err)}`,
+            5e3
+          );
         } finally {
-          profileRegenBtn.textContent = "重新生成";
-          profileRegenBtn.style.pointerEvents = "";
+          btn.textContent = original;
+          btn.style.pointerEvents = "";
         }
       });
     }

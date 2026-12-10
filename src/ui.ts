@@ -1975,16 +1975,31 @@ function bindLearningEvents(container: Element): void {
 
   if (profileRegenBtn) {
     profileRegenBtn.addEventListener("click", async () => {
-      (profileRegenBtn as HTMLElement).textContent = "生成中…";
-      (profileRegenBtn as HTMLElement).style.pointerEvents = "none";
+      const btn = profileRegenBtn as HTMLElement;
+      const original = btn.textContent ?? "重新生成";
+      btn.textContent = "生成中…";
+      btn.style.pointerEvents = "none";
       try {
-        await forceRefineProfile();
-        refreshLearningPanel(container);
-      } catch {
-        /* */
+        const res = await forceRefineProfile();
+        if (res.ok) {
+          showToast(`画像已重新生成（${res.chars ?? 0} 字）`, 2600);
+          // 成功才重绘面板（重绘会丢掉输入框里未保存的内容）
+          refreshLearningPanel(container);
+        } else {
+          // ★ 失败必须让用户看见原因，而不是按钮闪一下就恢复原状
+          showToast(
+            `画像生成失败：${res.reason ?? "未知原因"}`,
+            5000,
+          );
+        }
+      } catch (err) {
+        showToast(
+          `画像生成失败：${err instanceof Error ? err.message : String(err)}`,
+          5000,
+        );
       } finally {
-        (profileRegenBtn as HTMLElement).textContent = "重新生成";
-        (profileRegenBtn as HTMLElement).style.pointerEvents = "";
+        btn.textContent = original;
+        btn.style.pointerEvents = "";
       }
     });
   }

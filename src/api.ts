@@ -360,34 +360,50 @@ export async function testAPIConnection(
 }
 
 /**
+ * 画像更新的结果。
+ * ★ 必须把失败原因带出来：否则「重新生成」按钮失败时，用户只会看到
+ *   按钮从「生成中…」变回「重新生成」，完全不知道发生了什么。
+ */
+export interface RefineResult {
+  ok: boolean;
+  /** ok=false 时的可读原因，直接用于 UI 提示 */
+  reason?: string;
+  /** ok=true 时画像字数 */
+  chars?: number;
+}
+
+/**
  * 独立画像更新：不依赖评论扫描，直接调用 AI 精炼学习画像。
- * 由 recordLearning() 达到阈值时自动触发。
+ * 由 recordLearning() 达到阈值时自动触发（结果无人消费）。
  */
 export async function refineProfileNow(): Promise<void> {
-  return _refineProfile(false);
+  await _refineProfile(false);
 }
 
 /** 强制重新生成画像（忽略阈值，有记录就发） */
-export async function forceRefineProfile(): Promise<void> {
+export async function forceRefineProfile(): Promise<RefineResult> {
   return _refineProfile(true);
 }
 
-async function _refineProfile(force: boolean): Promise<void> {
+async function _refineProfile(force: boolean): Promise<RefineResult> {
   if (!force && !shouldRefineProfile()) {
     log(TAG, "refineProfile: 未达阈值，跳过");
-    return;
+    return { ok: false, reason: "未达到自动更新阈值" };
   }
 
   const config = getConfig();
   if (!config.apiKey && getPreset(config).needsAuth) {
     warn(TAG, " 画像更新跳过: 未配置API Key");
-    return;
+    return { ok: false, reason: "未配置 API Key" };
   }
 
   const records = config.learningCorrections;
   if (!Array.isArray(records) || records.length === 0) {
     warn(TAG, " 画像更新跳过: 无学习记录");
-    return;
+    return {
+      ok: false,
+      reason: "没有学习记录，先做几次「取消拉黑」或「手动拉黑」",
+    };
   }
 
   // 强制模式下临时将 lastRefinedCount 置 0 以生成完整指令
@@ -396,15 +412,19 @@ async function _refineProfile(force: boolean): Promise<void> {
     config.lastRefinedCount = 0;
   }
 
-  const instruction = buildRefinementInstruction();
-
-  if (force) {
-    config.lastRefinedCount = savedCount;
+  let instruction = "";
+  try {
+    instruction = buildRefinementInstruction();
+  } finally {
+    // 无论构建是否抛错都要还原，避免污染运行中的配置
+    if (force) {
+      config.lastRefinedCount = savedCount;
+    }
   }
 
   if (!instruction) {
     warn(TAG, " 画像更新跳过: 无更新指令");
-    return;
+    return { ok: false, reason: "无法构建画像更新指令" };
   }
 
   log(
@@ -443,20 +463,24 @@ async function _refineProfile(force: boolean): Promise<void> {
         `Profile update API error ${response.status}:`,
         errText.slice(0, 300),
       );
-      return;
+      const brief = errText.replace(/\s+/g, " ").trim().slice(0, 80);
+      return {
+        ok: false,
+        reason: `API 返回 HTTP ${response.status}${brief ? `：${brief}` : ""}`,
+      };
     }
 
     const data = await response.json();
     log(TAG, "画像更新 原始响应:", JSON.stringify(data).slice(0, 500));
     const content = data.choices?.[0]?.message?.content;
-    console.log(TAG, "画像更新 DeepSeek 返回内容:", content);
+    log(TAG, "画像更新 返回内容:", content);
     if (!content) {
       warn(
         TAG,
         " 画像更新: AI 返回空内容, raw choices:",
         JSON.stringify(data.choices).slice(0, 300),
       );
-      return;
+      return { ok: false, reason: "AI 返回了空内容" };
     }
 
     let jsonStr = content.trim();
@@ -465,16 +489,37 @@ async function _refineProfile(force: boolean): Promise<void> {
     if (jsonStr.endsWith("```")) jsonStr = jsonStr.slice(0, -3);
     jsonStr = jsonStr.trim();
 
-    const parsed = JSON.parse(jsonStr);
-    if (parsed.refinedProfile && typeof parsed.refinedProfile === "string") {
-      applyRefinedProfile(parsed.refinedProfile);
-    } else {
-      warn(TAG, " 画像更新: 未收到 refinedProfile 字段");
+    let parsed: { refinedProfile?: unknown };
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch {
+      console.error(TAG, "画像更新: 响应不是合法 JSON", jsonStr.slice(0, 200));
+      return { ok: false, reason: "AI 返回的不是合法 JSON" };
     }
+
+    const profileText = parsed.refinedProfile;
+    if (typeof profileText === "string" && profileText.trim().length >= 10) {
+      applyRefinedProfile(profileText);
+      return { ok: true, chars: profileText.trim().length };
+    }
+
+    warn(TAG, " 画像更新: 未收到有效的 refinedProfile 字段");
+    return {
+      ok: false,
+      reason: "AI 响应缺少 refinedProfile 字段（或内容过短）",
+    };
   } catch (err) {
     console.error(TAG, "Profile update failed:", err);
     if (err instanceof GMFetchError && err.isConnectRefused) {
       showConnectPrompt(err.hostname);
+      return {
+        ok: false,
+        reason: `无法连接 ${err.hostname}（需在 Tampermonkey 中授权）`,
+      };
     }
+    return {
+      ok: false,
+      reason: `请求失败：${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 }
