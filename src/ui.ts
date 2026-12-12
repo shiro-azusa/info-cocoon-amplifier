@@ -43,7 +43,7 @@ import {
 } from "./learning";
 import { getConfig } from "./config";
 import { log } from "./debug";
-import { record, getLogs, clearLogs, exportLogs } from "./logger";
+import { record, getLogs, clearLogs, exportLogs, isLogEnabled } from "./logger";
 
 // ──────────────────────────────────────────────
 // 设计令牌 —— Notion 风格
@@ -2106,6 +2106,12 @@ const LOG_LEVEL_COLOR: Record<string, string> = {
 function renderLogTab(root: HTMLElement): void {
   const el = root.querySelector("#ruozhi-log-content");
   if (!el) return;
+
+  if (!isLogEnabled()) {
+    el.innerHTML = `<div style="text-align:center;color:${COLOR.muted};padding:24px;line-height:1.8">开发者模式未开启<br><span style="font-size:11px">在「设置 → 开发者模式」中开启并保存后，才会记录操作日志。<br>日志只保留到浏览器会话结束，关闭浏览器即清空。</span></div>`;
+    return;
+  }
+
   const logs = getLogs();
   if (logs.length === 0) {
     el.innerHTML = `<div style="text-align:center;color:${COLOR.muted};padding:24px">暂无日志</div>`;

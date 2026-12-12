@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.7
+// @version      0.6.8
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -158,29 +158,65 @@ JSON 输出严格规则（必须严格遵守）：
     dynamicKeywords: [],
     dynamicHitAction: "fold"
   };
-  const KEY = "ruozhi-log";
+  const STORAGE_KEY = "ruozhi-log";
   const LIMIT = 300;
-  const FLUSH_MS = 2e3;
+  const FLUSH_MS = 1e3;
+  let enabled = false;
   let buffer = [];
   let loaded = false;
   let dirty = false;
   let flushTimer = null;
+  function storage() {
+    try {
+      return typeof sessionStorage !== "undefined" ? sessionStorage : null;
+    } catch {
+      return null;
+    }
+  }
+  function setLogEnabled(v) {
+    var _a;
+    if (v === enabled) return;
+    enabled = v;
+    if (!v) {
+      buffer = [];
+      dirty = false;
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      try {
+        (_a = storage()) == null ? void 0 : _a.removeItem(STORAGE_KEY);
+      } catch {
+      }
+    }
+  }
+  function isLogEnabled() {
+    return enabled;
+  }
   function isValid(e) {
     if (!e || typeof e !== "object") return false;
     const o = e;
     return typeof o.ts === "number" && typeof o.level === "string" && typeof o.msg === "string";
   }
   function load() {
+    var _a;
     if (loaded) return;
     loaded = true;
     try {
-      const raw = GM_getValue(KEY, "");
+      const raw = (_a = storage()) == null ? void 0 : _a.getItem(STORAGE_KEY);
       if (!raw) return;
       const arr = JSON.parse(raw);
       if (!Array.isArray(arr)) return;
       buffer = arr.filter(isValid).slice(-LIMIT);
     } catch {
       buffer = [];
+    }
+  }
+  function flush() {
+    var _a;
+    try {
+      (_a = storage()) == null ? void 0 : _a.setItem(STORAGE_KEY, JSON.stringify(buffer.slice(-LIMIT)));
+    } catch {
     }
   }
   function scheduleFlush$1() {
@@ -190,33 +226,32 @@ JSON 输出严格规则（必须严格遵守）：
       flushTimer = null;
       if (!dirty) return;
       dirty = false;
-      try {
-        GM_setValue(KEY, JSON.stringify(buffer.slice(-LIMIT)));
-      } catch {
-      }
+      flush();
     }, FLUSH_MS);
   }
   function record(level, tag, message) {
+    if (!enabled) return;
     load();
     buffer.push({ ts: Date.now(), level, tag, msg: message.slice(0, 500) });
     if (buffer.length > LIMIT) buffer.splice(0, buffer.length - LIMIT);
     scheduleFlush$1();
   }
   function getLogs() {
+    if (!enabled) return [];
     load();
     return buffer.slice().reverse();
   }
   function clearLogs() {
+    var _a;
     buffer = [];
     dirty = false;
     try {
-      GM_setValue(KEY, "[]");
+      (_a = storage()) == null ? void 0 : _a.removeItem(STORAGE_KEY);
     } catch {
     }
   }
   function exportLogs() {
-    load();
-    return JSON.stringify(buffer.slice().reverse(), null, 2);
+    return JSON.stringify(getLogs(), null, 2);
   }
   function redactString(s) {
     return s.replace(
@@ -239,6 +274,7 @@ JSON 输出严格规则（必须严格遵守）：
   let _devMode = false;
   function setDevMode(v) {
     _devMode = v;
+    setLogEnabled(v);
   }
   const LOG_DROP = [
     /scanPage: 找到/,
@@ -5068,6 +5104,10 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
   function renderLogTab(root) {
     const el = root.querySelector("#ruozhi-log-content");
     if (!el) return;
+    if (!isLogEnabled()) {
+      el.innerHTML = `<div style="text-align:center;color:${COLOR.muted};padding:24px;line-height:1.8">开发者模式未开启<br><span style="font-size:11px">在「设置 → 开发者模式」中开启并保存后，才会记录操作日志。<br>日志只保留到浏览器会话结束，关闭浏览器即清空。</span></div>`;
+      return;
+    }
     const logs = getLogs();
     if (logs.length === 0) {
       el.innerHTML = `<div style="text-align:center;color:${COLOR.muted};padding:24px">暂无日志</div>`;
