@@ -44,6 +44,7 @@ import {
 import { getConfig } from "./config";
 import { log } from "./debug";
 import { record, getLogs, clearLogs, exportLogs, isLogEnabled } from "./logger";
+import { getCommentRoot, deepFindAllDeep } from "./dom-utils";
 
 // ──────────────────────────────────────────────
 // 设计令牌 —— Notion 风格
@@ -990,6 +991,8 @@ function bindPanelEvents(
 
       if (tabName === "设置" && sections["设置"]) {
         sections["设置"].style.display = "block";
+        // 折叠条可能是在面板打开之后才产生的，切回设置页时重新统计一次
+        refreshPageHint();
       } else if (tabName === "统计" && sections["统计"]) {
         sections["统计"].style.display = "block";
         updateStatsPanel();
@@ -1260,7 +1263,12 @@ function bindPanelEvents(
     users: number;
     rows: { mid: number; uname: string; severity: string }[];
   } => {
-    const nodes = document.querySelectorAll<HTMLElement>("[data-ruozhi-mid]");
+    // ★ 折叠条插在 bili-comments 的 shadow 树里，document.querySelectorAll
+    //   穿不过 shadow 边界，必须用深搜。
+    const root = getCommentRoot();
+    const nodes = root
+      ? (deepFindAllDeep(root, "[data-ruozhi-mid]") as HTMLElement[])
+      : [];
     const seen = new Set<number>();
     const rows: { mid: number; uname: string; severity: string }[] = [];
     for (const el of nodes) {

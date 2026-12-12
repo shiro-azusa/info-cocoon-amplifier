@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.8
+// @version      0.6.9
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -1694,6 +1694,18 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     }
     return candidates;
   }
+  function deepFindAllDeep(root, sel, out = []) {
+    try {
+      for (const e of root.querySelectorAll(sel)) out.push(e);
+    } catch {
+    }
+    for (const child of root.children) {
+      const ce = child;
+      if (ce.shadowRoot) deepFindAllDeep(ce.shadowRoot, sel, out);
+      deepFindAllDeep(ce, sel, out);
+    }
+    return out;
+  }
   const TAG$8 = "[ruozhi-filter]";
   const UNKNOWN_UNAME = "未知用户";
   const NESTED_COMMENT_TAGS = /* @__PURE__ */ new Set([
@@ -2258,19 +2270,6 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       };
       c();
     });
-  }
-  function deepFindAllDeep(root, sel, out = []) {
-    try {
-      const found = root.querySelectorAll(sel);
-      for (const e of found) out.push(e);
-    } catch {
-    }
-    for (const child of root.children) {
-      const ce = child;
-      if (ce.shadowRoot) deepFindAllDeep(ce.shadowRoot, sel, out);
-      deepFindAllDeep(ce, sel, out);
-    }
-    return out;
   }
   function actionBarScopes(renderer) {
     const out = [];
@@ -4283,6 +4282,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         );
         if (tabName === "设置" && sections["设置"]) {
           sections["设置"].style.display = "block";
+          refreshPageHint();
         } else if (tabName === "统计" && sections["统计"]) {
           sections["统计"].style.display = "block";
           updateStatsPanel();
@@ -4458,7 +4458,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       "#ruozhi-sync-page-hint"
     );
     const scanPageFolded = () => {
-      const nodes = document.querySelectorAll("[data-ruozhi-mid]");
+      const root2 = getCommentRoot();
+      const nodes = root2 ? deepFindAllDeep(root2, "[data-ruozhi-mid]") : [];
       const seen = /* @__PURE__ */ new Set();
       const rows = [];
       for (const el of nodes) {

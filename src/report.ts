@@ -5,6 +5,7 @@
 const TAG = "[ruozhi-filter]";
 import { log, warn } from "./debug";
 import { showToast } from "./ui";
+import { deepFindAllDeep } from "./dom-utils";
 
 async function copyToClipboard(text: string): Promise<boolean> {
   try {
@@ -88,20 +89,6 @@ function waitFor(cb: () => boolean, ms: number): Promise<boolean> {
 }
 
 /** 递归深搜：同时穿透 light DOM 与 Shadow DOM */
-function deepFindAllDeep(root: ParentNode, sel: string, out: Element[] = []): Element[] {
-  try {
-    const found = root.querySelectorAll(sel);
-    for (const e of found) out.push(e);
-  } catch {
-    /* 某些根节点不支持 querySelectorAll 时忽略 */
-  }
-  for (const child of root.children) {
-    const ce = child as Element;
-    if (ce.shadowRoot) deepFindAllDeep(ce.shadowRoot, sel, out);
-    deepFindAllDeep(ce, sel, out);
-  }
-  return out;
-}
 
 /**
  * 枚举所有「可能承载本条评论操作栏」的作用域，由近到远。

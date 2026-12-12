@@ -58,8 +58,7 @@ export function getCommentRoot(): ParentNode | null {
  * 在指定的根节点内查找评论元素
  * 使用多种策略，从精确到启发式
  */
-export function findCommentElements(
-  root: ParentNode,
+export function findCommentElements(  root: ParentNode,
 ): NodeListOf<Element> | Element[] {
   // 策略1: bili-comment-thread-renderer (B站新版评论区自定义元素)
   let items = root.querySelectorAll("bili-comment-thread-renderer");
@@ -90,4 +89,29 @@ export function findCommentElements(
     candidates.push(d);
   }
   return candidates;
+}
+
+/**
+ * 递归深搜：同时穿透 light DOM 与 Shadow DOM。
+ *
+ * ★ querySelectorAll 不会穿透 shadow 边界，而 B 站评论区的折叠条、评论
+ *   渲染器都在 shadow 树里。任何「在页面上找插件自己插入的元素」的场景
+ *   都必须用这个，而不是 document.querySelectorAll。
+ */
+export function deepFindAllDeep(
+  root: ParentNode,
+  sel: string,
+  out: Element[] = [],
+): Element[] {
+  try {
+    for (const e of root.querySelectorAll(sel)) out.push(e);
+  } catch {
+    // 某些根节点不支持 querySelectorAll 时忽略
+  }
+  for (const child of root.children) {
+    const ce = child as Element;
+    if (ce.shadowRoot) deepFindAllDeep(ce.shadowRoot, sel, out);
+    deepFindAllDeep(ce, sel, out);
+  }
+  return out;
 }
