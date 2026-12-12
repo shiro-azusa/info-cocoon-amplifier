@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.6
+// @version      0.6.7
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -158,15 +158,115 @@ JSON 输出严格规则（必须严格遵守）：
     dynamicKeywords: [],
     dynamicHitAction: "fold"
   };
+  const KEY = "ruozhi-log";
+  const LIMIT = 300;
+  const FLUSH_MS = 2e3;
+  let buffer = [];
+  let loaded = false;
+  let dirty = false;
+  let flushTimer = null;
+  function isValid(e) {
+    if (!e || typeof e !== "object") return false;
+    const o = e;
+    return typeof o.ts === "number" && typeof o.level === "string" && typeof o.msg === "string";
+  }
+  function load() {
+    if (loaded) return;
+    loaded = true;
+    try {
+      const raw = GM_getValue(KEY, "");
+      if (!raw) return;
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return;
+      buffer = arr.filter(isValid).slice(-LIMIT);
+    } catch {
+      buffer = [];
+    }
+  }
+  function scheduleFlush$1() {
+    dirty = true;
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      if (!dirty) return;
+      dirty = false;
+      try {
+        GM_setValue(KEY, JSON.stringify(buffer.slice(-LIMIT)));
+      } catch {
+      }
+    }, FLUSH_MS);
+  }
+  function record(level, tag, message) {
+    load();
+    buffer.push({ ts: Date.now(), level, tag, msg: message.slice(0, 500) });
+    if (buffer.length > LIMIT) buffer.splice(0, buffer.length - LIMIT);
+    scheduleFlush$1();
+  }
+  function getLogs() {
+    load();
+    return buffer.slice().reverse();
+  }
+  function clearLogs() {
+    buffer = [];
+    dirty = false;
+    try {
+      GM_setValue(KEY, "[]");
+    } catch {
+    }
+  }
+  function exportLogs() {
+    load();
+    return JSON.stringify(buffer.slice().reverse(), null, 2);
+  }
+  function redactString(s) {
+    return s.replace(
+      /(["']?(?:apiKey|api_key|authorization|token|secret|password)["']?\s*[:=]\s*["']?)([^"'",\s}]{4,})/gi,
+      (_m, prefix, val) => prefix + val.slice(0, 4) + "****"
+    ).replace(/Bearer\s+[A-Za-z0-9._-]{4,}/gi, "Bearer ****");
+  }
+  function formatArgs(args) {
+    return args.map((a) => {
+      if (typeof a === "string") return redactString(a);
+      if (a instanceof Error) return redactString(`${a.name}: ${a.message}`);
+      try {
+        const json = JSON.stringify(a);
+        return json === void 0 ? String(a) : redactString(json);
+      } catch {
+        return Object.prototype.toString.call(a);
+      }
+    }).join(" ");
+  }
   let _devMode = false;
   function setDevMode(v) {
     _devMode = v;
   }
+  const LOG_DROP = [
+    /scanPage: 找到/,
+    // 每 3 秒一次的心跳
+    /请求体:/,
+    // 含 apiKey
+    /System Prompt/,
+    // 太长
+    /DeepSeek 用量/,
+    // 噪音
+    /DeepSeek 返回内容:/,
+    // 全文太长
+    /画像更新 原始响应/
+    // 全文太长
+  ];
+  function shouldRecord(msg) {
+    if (msg.length > 400) return false;
+    return !LOG_DROP.some((re) => re.test(msg));
+  }
   function log(tag, ...args) {
     if (_devMode) console.log(tag, ...args);
+    const msg = formatArgs(args);
+    if (shouldRecord(msg)) record("debug", tag, msg);
   }
   function warn(tag, ...args) {
     if (_devMode) console.warn(tag, ...args);
+    const msg = formatArgs(args);
+    if (shouldRecord(msg)) record("warn", tag, msg);
   }
   let _config = null;
   function getConfig() {
@@ -1759,6 +1859,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
             if (json.code === 0) {
               markSyncedToBilibili(mid);
               console.log(`[ruozhi-filter] 已同步拉黑 UID ${mid} 到 B 站`);
+              record("info", "[ruozhi-filter]", `同步拉黑到 B 站: UID ${mid}`);
               resolve(true);
               return;
             }
@@ -1800,6 +1901,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
             if (json.code === 0) {
               unmarkSyncedToBilibili(mid);
               console.log(`[ruozhi-filter] 已同步解除 B站拉黑 UID ${mid}`);
+              record("info", "[ruozhi-filter]", `同步解除 B站拉黑: UID ${mid}`);
             } else {
               console.warn(`[ruozhi-filter] 同步解除失败: ${json.code} ${json.message}`);
             }
@@ -1895,8 +1997,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
   }
   function isBlacklistedSync(mid, uname) {
     if (mid > 0) {
-      const record = blByMid.get(mid);
-      if (record) return record;
+      const record2 = blByMid.get(mid);
+      if (record2) return record2;
     }
     if (isPlaceholderUname(uname)) return null;
     const uid = blacklistKey(uname);
@@ -1910,15 +2012,15 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     if (mem) return mem;
     const db = await getDB();
     if (mid > 0) {
-      const record = await db.get("blacklist", mid);
-      if (record) return record;
+      const record2 = await db.get("blacklist", mid);
+      if (record2) return record2;
     }
     if (isPlaceholderUname(uname)) return null;
     return await db.getFromIndex("blacklist", "uid", blacklistKey(uname)) ?? null;
   }
-  async function addToBlacklist(record) {
-    const placeholder = isPlaceholderUname(record.uname);
-    if (placeholder && record.mid <= 0) {
+  async function addToBlacklist(record$1) {
+    const placeholder = isPlaceholderUname(record$1.uname);
+    if (placeholder && record$1.mid <= 0) {
       warn(
         "[ruozhi-filter]",
         "拒绝写入黑名单：用户名未解析且无 mid（会与其他用户碰撞）"
@@ -1926,10 +2028,15 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       return;
     }
     const db = await getDB();
-    const uid = placeholder ? 0 : blacklistKey(record.uname);
-    const key = record.mid > 0 ? record.mid : uid;
-    const entry = { ...record, mid: key, uid };
+    const uid = placeholder ? 0 : blacklistKey(record$1.uname);
+    const key = record$1.mid > 0 ? record$1.mid : uid;
+    const entry = { ...record$1, mid: key, uid };
     await db.put("blacklist", entry);
+    record(
+      "info",
+      "[ruozhi-filter]",
+      `加入黑名单: ${record$1.uname} (mid=${record$1.mid}) ${record$1.reason}`
+    );
     if (memoryCacheReady) {
       blByMid.set(key, entry);
       if (uid > 0) blByUid.set(uid, entry);
@@ -1941,12 +2048,13 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
   }
   async function removeFromBlacklist(mid) {
     const db = await getDB();
-    const record = blByMid.get(mid);
-    if (record) {
+    const record$1 = blByMid.get(mid);
+    if (record$1) {
       blByMid.delete(mid);
-      if (record.uid) blByUid.delete(record.uid);
+      if (record$1.uid) blByUid.delete(record$1.uid);
     }
     await db.delete("blacklist", mid);
+    record("info", "[ruozhi-filter]", `移除黑名单: mid=${mid}`);
   }
   async function clearBlacklist() {
     const db = await getDB();
@@ -2027,9 +2135,9 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     try {
       const db = await getDB();
       const allBL = await db.getAll("blacklist");
-      for (const record of allBL) {
-        blByMid.set(record.mid, record);
-        if (record.uid) blByUid.set(record.uid, record);
+      for (const record2 of allBL) {
+        blByMid.set(record2.mid, record2);
+        if (record2.uid) blByUid.set(record2.uid, record2);
       }
       const allCache = await db.getAll("cache");
       const now = Date.now();
@@ -3822,7 +3930,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
 
   <!-- Tab 导航 -->
   <div id="ruozhi-tabs" style="display:flex;border-bottom:1px solid ${COLOR.border};gap:4px">
-    ${["设置", "统计", "学习"].map(
+    ${["设置", "统计", "学习", "日志"].map(
     (name, idx) => `<button class="ruozhi-tab${idx === 0 ? " active" : ""}" data-tab="${name}" style="flex:1;padding:8px 12px;border:none;background:${idx === 0 ? COLOR.accent : "transparent"};cursor:pointer;font-size:13px;font-family:${FONT};color:${idx === 0 ? COLOR.textOnAccent : COLOR.secondary};border-bottom:2px solid ${idx === 0 ? COLOR.accent : "transparent"};font-weight:${idx === 0 ? "600" : "400"};border-radius:6px 6px 0 0">${name}</button>`
   ).join("")}
   </div>
@@ -4088,10 +4196,23 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     <!-- 学习记录 -->
     <div id="ruozhi-learning-content" style="font-family:${FONT}">加载中…</div>
   </div>
+
+  <!-- ========== 日志 Tab ========== -->
+  <div id="ruozhi-tab-log" style="display:none;overflow-y:auto;flex:1;padding:16px 20px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <span style="font-size:12px;font-weight:600;color:${COLOR.secondary}">操作日志</span>
+      <div style="display:flex;gap:6px">
+        <button id="ruozhi-log-refresh" style="padding:4px 12px;font-size:12px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.secondary};cursor:pointer;font-family:${FONT}">刷新</button>
+        <button id="ruozhi-log-export" style="padding:4px 12px;font-size:12px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.secondary};cursor:pointer;font-family:${FONT}">导出</button>
+        <button id="ruozhi-log-clear" style="padding:4px 12px;font-size:12px;border:1px solid ${COLOR.red}33;border-radius:4px;background:${COLOR.bg};color:${COLOR.red};cursor:pointer;font-family:${FONT}">清空</button>
+      </div>
+    </div>
+    <div id="ruozhi-log-content" style="font-family:${FONT};font-size:11px;line-height:1.6"></div>
+  </div>
 </div>`;
   }
   function bindPanelEvents(root, config, onConfigChange) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q, _r;
     const tabs = root.querySelectorAll(".ruozhi-tab");
     (_a = root.querySelector("#ruozhi-panel-close")) == null ? void 0 : _a.addEventListener("click", () => {
       if (panelRoot) {
@@ -4118,7 +4239,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         const sections = {
           设置: root.querySelector("#ruozhi-tab-settings"),
           统计: root.querySelector("#ruozhi-tab-stats"),
-          学习: root.querySelector("#ruozhi-tab-learning")
+          学习: root.querySelector("#ruozhi-tab-learning"),
+          日志: root.querySelector("#ruozhi-tab-log")
         };
         Object.values(sections).forEach(
           (el) => el && (el.style.display = "none")
@@ -4138,11 +4260,25 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           }
           showKBPanel(root);
           bindKnowledgeEvents(root);
+        } else if (tabName === "日志" && sections["日志"]) {
+          sections["日志"].style.display = "block";
+          renderLogTab(root);
         }
       });
     });
-    (_b = root.querySelector("#ruozhi-save")) == null ? void 0 : _b.addEventListener("click", () => {
-      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _A, _B, _C, _D;
+    (_b = root.querySelector("#ruozhi-log-refresh")) == null ? void 0 : _b.addEventListener("click", () => {
+      renderLogTab(root);
+    });
+    (_c = root.querySelector("#ruozhi-log-clear")) == null ? void 0 : _c.addEventListener("click", () => {
+      if (!confirm("确定清空操作日志？")) return;
+      clearLogs();
+      renderLogTab(root);
+    });
+    (_d = root.querySelector("#ruozhi-log-export")) == null ? void 0 : _d.addEventListener("click", () => {
+      exportLogsToClipboard();
+    });
+    (_e = root.querySelector("#ruozhi-save")) == null ? void 0 : _e.addEventListener("click", () => {
+      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p2, _q2, _r2, _s, _t, _u, _v, _w, _x, _y, _z, _A, _B, _C, _D;
       let storedConfig = {};
       try {
         storedConfig = JSON.parse(GM_getValue("ruozhi-config", "{}"));
@@ -4175,9 +4311,9 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           ((_n2 = root.querySelector("#ruozhi-price")) == null ? void 0 : _n2.value) || "1.1"
         ) || 1.1,
         sendUname: ((_o2 = root.querySelector("#ruozhi-send-uname")) == null ? void 0 : _o2.checked) ?? false,
-        sendMid: ((_p = root.querySelector("#ruozhi-send-mid")) == null ? void 0 : _p.checked) ?? false,
-        sendVideoDesc: ((_q = root.querySelector("#ruozhi-send-videodesc")) == null ? void 0 : _q.checked) ?? false,
-        learningEnabled: ((_r = root.querySelector("#ruozhi-learning")) == null ? void 0 : _r.checked) ?? true,
+        sendMid: ((_p2 = root.querySelector("#ruozhi-send-mid")) == null ? void 0 : _p2.checked) ?? false,
+        sendVideoDesc: ((_q2 = root.querySelector("#ruozhi-send-videodesc")) == null ? void 0 : _q2.checked) ?? false,
+        learningEnabled: ((_r2 = root.querySelector("#ruozhi-learning")) == null ? void 0 : _r2.checked) ?? true,
         fontScale: parseFloat(
           ((_s = root.querySelector("#ruozhi-font-scale-label")) == null ? void 0 : _s.textContent) ?? "1.0"
         ) || 1,
@@ -4200,7 +4336,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       onConfigChange(newConfig);
       showPanelStatus(root, "已保存", COLOR.green);
     });
-    (_c = root.querySelector("#ruozhi-rcmd-enable")) == null ? void 0 : _c.addEventListener("change", () => {
+    (_f = root.querySelector("#ruozhi-rcmd-enable")) == null ? void 0 : _f.addEventListener("change", () => {
       var _a2;
       const checked = (_a2 = root.querySelector("#ruozhi-rcmd-enable")) == null ? void 0 : _a2.checked;
       const promptRow = root.querySelector(
@@ -4208,7 +4344,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       );
       if (promptRow) promptRow.style.display = checked ? "" : "none";
     });
-    (_d = root.querySelector("#ruozhi-sync-mode")) == null ? void 0 : _d.addEventListener("change", () => {
+    (_g = root.querySelector("#ruozhi-sync-mode")) == null ? void 0 : _g.addEventListener("change", () => {
       var _a2;
       const val = (_a2 = root.querySelector("#ruozhi-sync-mode")) == null ? void 0 : _a2.value;
       const row = root.querySelector("#ruozhi-sync-severities-row");
@@ -4343,7 +4479,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       showToast(`拉黑完成：成功 ${done} / ${rows.length}`, 3200);
       refreshPageHint();
     });
-    (_e = root.querySelector("#ruozhi-enable-bl")) == null ? void 0 : _e.addEventListener("change", () => {
+    (_h = root.querySelector("#ruozhi-enable-bl")) == null ? void 0 : _h.addEventListener("change", () => {
       var _a2;
       const checked = (_a2 = root.querySelector("#ruozhi-enable-bl")) == null ? void 0 : _a2.checked;
       const confirmRow = root.querySelector(
@@ -4351,7 +4487,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       );
       if (confirmRow) confirmRow.style.display = checked ? "" : "none";
     });
-    (_f = root.querySelector("#ruozhi-provider")) == null ? void 0 : _f.addEventListener("change", () => {
+    (_i = root.querySelector("#ruozhi-provider")) == null ? void 0 : _i.addEventListener("change", () => {
       var _a2;
       const val = (_a2 = root.querySelector("#ruozhi-provider")) == null ? void 0 : _a2.value;
       if (!val) return;
@@ -4371,7 +4507,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         apiKeyRow.style.display = preset.needsAuth ? "" : "none";
       }
     });
-    const initProvider = (_g = root.querySelector("#ruozhi-provider")) == null ? void 0 : _g.value;
+    const initProvider = (_j = root.querySelector("#ruozhi-provider")) == null ? void 0 : _j.value;
     if (initProvider) {
       const preset = PROVIDER_PRESETS[initProvider];
       const apiKeyRow = root.querySelector("#ruozhi-apikey-row");
@@ -4379,7 +4515,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         apiKeyRow.style.display = "none";
       }
     }
-    (_h = root.querySelector("#ruozhi-test")) == null ? void 0 : _h.addEventListener("click", async () => {
+    (_k = root.querySelector("#ruozhi-test")) == null ? void 0 : _k.addEventListener("click", async () => {
       var _a2, _b2, _c2, _d2, _e2;
       const provider = (_a2 = root.querySelector("#ruozhi-provider")) == null ? void 0 : _a2.value;
       const needsAuth = ((_b2 = PROVIDER_PRESETS[provider]) == null ? void 0 : _b2.needsAuth) ?? true;
@@ -4409,11 +4545,11 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         testStatus.style.color = ok ? COLOR.green : COLOR.red;
       }
     });
-    (_i = root.querySelector("#ruozhi-clear-cache")) == null ? void 0 : _i.addEventListener("click", async () => {
+    (_l = root.querySelector("#ruozhi-clear-cache")) == null ? void 0 : _l.addEventListener("click", async () => {
       await clearCache();
       showPanelStatus(root, "缓存已清除", COLOR.green);
     });
-    (_j = root.querySelector("#ruozhi-clear-bl")) == null ? void 0 : _j.addEventListener("click", async () => {
+    (_m = root.querySelector("#ruozhi-clear-bl")) == null ? void 0 : _m.addEventListener("click", async () => {
       if (!confirm(
         "确定清空所有本地黑名单记录？\n\n注意：此操作不会解除 B站账号的拉黑，B站黑名单不受影响。"
       ))
@@ -4425,7 +4561,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       if (blContent)
         blContent.innerHTML = `<div style="padding:24px;text-align:center;color:${COLOR.muted}">暂无黑名单记录</div>`;
     });
-    (_k = root.querySelector("#ruozhi-clear-learning")) == null ? void 0 : _k.addEventListener("click", () => {
+    (_n = root.querySelector("#ruozhi-clear-learning")) == null ? void 0 : _n.addEventListener("click", () => {
       if (!confirm("确定清除所有学习记录？此操作不可撤销。")) return;
       clearLearning();
       showPanelStatus(root, "学习记录已清除", COLOR.green);
@@ -4438,7 +4574,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       updateStatsPanel();
       showPanelStatus(root, "统计已重置", COLOR.green);
     });
-    (_l = root.querySelector("#ruozhi-theme")) == null ? void 0 : _l.addEventListener("change", () => {
+    (_o = root.querySelector("#ruozhi-theme")) == null ? void 0 : _o.addEventListener("change", () => {
       var _a2;
       const themeName = (_a2 = root.querySelector("#ruozhi-theme")) == null ? void 0 : _a2.value;
       if (!themeName) return;
@@ -4465,15 +4601,15 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       if (panelRoot) panelRoot.style.zoom = String(clamped);
       if (fabContainer) fabContainer.style.zoom = String(clamped);
     }
-    (_m = root.querySelector("#ruozhi-font-down")) == null ? void 0 : _m.addEventListener("click", () => {
+    (_p = root.querySelector("#ruozhi-font-down")) == null ? void 0 : _p.addEventListener("click", () => {
       const cur = parseFloat((fontLabel == null ? void 0 : fontLabel.textContent) ?? "1.0");
       applyFontScale(cur - 0.1);
     });
-    (_n = root.querySelector("#ruozhi-font-up")) == null ? void 0 : _n.addEventListener("click", () => {
+    (_q = root.querySelector("#ruozhi-font-up")) == null ? void 0 : _q.addEventListener("click", () => {
       const cur = parseFloat((fontLabel == null ? void 0 : fontLabel.textContent) ?? "1.0");
       applyFontScale(cur + 0.1);
     });
-    (_o = root.querySelector("#ruozhi-font-reset")) == null ? void 0 : _o.addEventListener("click", () => {
+    (_r = root.querySelector("#ruozhi-font-reset")) == null ? void 0 : _r.addEventListener("click", () => {
       applyFontScale(1);
     });
   }
@@ -4923,6 +5059,62 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     contentEl.innerHTML = buildLearningPanelHTML();
     bindLearningEvents(contentEl);
   }
+  const LOG_LEVEL_COLOR = {
+    info: COLOR.text,
+    debug: COLOR.muted,
+    warn: COLOR.amber,
+    error: COLOR.red
+  };
+  function renderLogTab(root) {
+    const el = root.querySelector("#ruozhi-log-content");
+    if (!el) return;
+    const logs = getLogs();
+    if (logs.length === 0) {
+      el.innerHTML = `<div style="text-align:center;color:${COLOR.muted};padding:24px">暂无日志</div>`;
+      return;
+    }
+    el.innerHTML = logs.map((e) => {
+      const time = new Date(e.ts).toLocaleTimeString("zh-CN", {
+        hour12: false
+      });
+      const color = LOG_LEVEL_COLOR[e.level] ?? COLOR.text;
+      const tag = e.tag ? `<span style="opacity:0.55">${esc(e.tag)}</span> ` : "";
+      return `<div style="padding:3px 0;border-bottom:1px solid ${COLOR.border};color:${color};word-break:break-word"><span style="opacity:0.5">${time}</span> <span style="opacity:0.65">[${e.level}]</span> ${tag}${esc(e.msg)}</div>`;
+    }).join("");
+  }
+  function exportLogsToClipboard() {
+    var _a;
+    const data = exportLogs();
+    const fallback = () => {
+      const ta = document.createElement("textarea");
+      ta.value = data;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      let ok = false;
+      try {
+        ok = document.execCommand("copy");
+      } catch {
+        ok = false;
+      }
+      ta.remove();
+      if (ok) showToast("日志已复制到剪贴板", 2e3);
+      else {
+        showToast("复制失败，已打印到控制台", 3e3);
+        console.log(data);
+      }
+    };
+    if ((_a = navigator.clipboard) == null ? void 0 : _a.writeText) {
+      navigator.clipboard.writeText(data).then(
+        () => showToast("日志已复制到剪贴板", 2e3),
+        fallback
+      );
+    } else {
+      fallback();
+    }
+  }
   const TAG$2 = "[ruozhi-filter]";
   function foldEl(el, info, verdict, style = "classic") {
     var _a, _b, _c, _d, _e, _f;
@@ -4992,6 +5184,11 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       foldElDiv.dataset.ruozhiMid = String(info.mid || "");
       foldElDiv.dataset.ruozhiSeverity = verdict.severity;
       foldElDiv.dataset.ruozhiUname = info.uname;
+      record(
+        "info",
+        TAG$2,
+        `折叠: ${info.uname} (mid=${info.mid}) [${verdict.severity}] ${verdict.reason}`
+      );
       if (style === "clean") {
         const btns = el.__ruozhiBtns;
         if (btns) {
@@ -5111,6 +5308,11 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         h.dataset.ruozhiMid = String(meta.mid || "");
         h.dataset.ruozhiSeverity = meta.severity;
         if (meta.uname) h.dataset.ruozhiUname = meta.uname;
+        record(
+          "info",
+          TAG$2,
+          `隐藏: ${meta.uname ?? ""} (mid=${meta.mid}) [${meta.severity}]`
+        );
       }
       const btns = el.__ruozhiBtns;
       if (btns) {

@@ -43,6 +43,7 @@ import {
 } from "./learning";
 import { getConfig } from "./config";
 import { log } from "./debug";
+import { record, getLogs, clearLogs, exportLogs } from "./logger";
 
 // ──────────────────────────────────────────────
 // 设计令牌 —— Notion 风格
@@ -652,7 +653,7 @@ function buildPanelHTML(config: FilterConfig): string {
 
   <!-- Tab 导航 -->
   <div id="ruozhi-tabs" style="display:flex;border-bottom:1px solid ${COLOR.border};gap:4px">
-    ${["设置", "统计", "学习"]
+    ${["设置", "统计", "学习", "日志"]
       .map(
         (name, idx) =>
           `<button class="ruozhi-tab${idx === 0 ? " active" : ""}" data-tab="${name}" style="flex:1;padding:8px 12px;border:none;background:${idx === 0 ? COLOR.accent : "transparent"};cursor:pointer;font-size:13px;font-family:${FONT};color:${idx === 0 ? COLOR.textOnAccent : COLOR.secondary};border-bottom:2px solid ${idx === 0 ? COLOR.accent : "transparent"};font-weight:${idx === 0 ? "600" : "400"};border-radius:6px 6px 0 0">${name}</button>`,
@@ -921,6 +922,19 @@ function buildPanelHTML(config: FilterConfig): string {
     <!-- 学习记录 -->
     <div id="ruozhi-learning-content" style="font-family:${FONT}">加载中…</div>
   </div>
+
+  <!-- ========== 日志 Tab ========== -->
+  <div id="ruozhi-tab-log" style="display:none;overflow-y:auto;flex:1;padding:16px 20px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <span style="font-size:12px;font-weight:600;color:${COLOR.secondary}">操作日志</span>
+      <div style="display:flex;gap:6px">
+        <button id="ruozhi-log-refresh" style="padding:4px 12px;font-size:12px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.secondary};cursor:pointer;font-family:${FONT}">刷新</button>
+        <button id="ruozhi-log-export" style="padding:4px 12px;font-size:12px;border:1px solid ${COLOR.border};border-radius:4px;background:${COLOR.bg};color:${COLOR.secondary};cursor:pointer;font-family:${FONT}">导出</button>
+        <button id="ruozhi-log-clear" style="padding:4px 12px;font-size:12px;border:1px solid ${COLOR.red}33;border-radius:4px;background:${COLOR.bg};color:${COLOR.red};cursor:pointer;font-family:${FONT}">清空</button>
+      </div>
+    </div>
+    <div id="ruozhi-log-content" style="font-family:${FONT};font-size:11px;line-height:1.6"></div>
+  </div>
 </div>`;
 }
 
@@ -967,6 +981,7 @@ function bindPanelEvents(
         设置: root.querySelector("#ruozhi-tab-settings") as HTMLElement,
         统计: root.querySelector("#ruozhi-tab-stats") as HTMLElement,
         学习: root.querySelector("#ruozhi-tab-learning") as HTMLElement,
+        日志: root.querySelector("#ruozhi-tab-log") as HTMLElement,
       };
 
       Object.values(sections).forEach(
@@ -988,8 +1003,24 @@ function bindPanelEvents(
         }
         showKBPanel(root);
         bindKnowledgeEvents(root);
+      } else if (tabName === "日志" && sections["日志"]) {
+        sections["日志"].style.display = "block";
+        renderLogTab(root);
       }
     });
+  });
+
+  // 日志操作
+  root.querySelector("#ruozhi-log-refresh")?.addEventListener("click", () => {
+    renderLogTab(root);
+  });
+  root.querySelector("#ruozhi-log-clear")?.addEventListener("click", () => {
+    if (!confirm("确定清空操作日志？")) return;
+    clearLogs();
+    renderLogTab(root);
+  });
+  root.querySelector("#ruozhi-log-export")?.addEventListener("click", () => {
+    exportLogsToClipboard();
   });
 
   // 保存
@@ -2062,6 +2093,70 @@ function refreshLearningPanel(container: Element): void {
 }
 
 // ──────────────────────────────────────────────
+// 操作日志
+// ──────────────────────────────────────────────
+
+const LOG_LEVEL_COLOR: Record<string, string> = {
+  info: COLOR.text,
+  debug: COLOR.muted,
+  warn: COLOR.amber,
+  error: COLOR.red,
+};
+
+function renderLogTab(root: HTMLElement): void {
+  const el = root.querySelector("#ruozhi-log-content");
+  if (!el) return;
+  const logs = getLogs();
+  if (logs.length === 0) {
+    el.innerHTML = `<div style="text-align:center;color:${COLOR.muted};padding:24px">暂无日志</div>`;
+    return;
+  }
+  el.innerHTML = logs
+    .map((e) => {
+      const time = new Date(e.ts).toLocaleTimeString("zh-CN", {
+        hour12: false,
+      });
+      const color = LOG_LEVEL_COLOR[e.level] ?? COLOR.text;
+      const tag = e.tag ? `<span style="opacity:0.55">${esc(e.tag)}</span> ` : "";
+      return `<div style="padding:3px 0;border-bottom:1px solid ${COLOR.border};color:${color};word-break:break-word"><span style="opacity:0.5">${time}</span> <span style="opacity:0.65">[${e.level}]</span> ${tag}${esc(e.msg)}</div>`;
+    })
+    .join("");
+}
+
+function exportLogsToClipboard(): void {
+  const data = exportLogs();
+  const fallback = () => {
+    const ta = document.createElement("textarea");
+    ta.value = data;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    if (ok) showToast("日志已复制到剪贴板", 2000);
+    else {
+      showToast("复制失败，已打印到控制台", 3000);
+      console.log(data);
+    }
+  };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(data).then(
+      () => showToast("日志已复制到剪贴板", 2000),
+      fallback,
+    );
+  } else {
+    fallback();
+  }
+}
+
+// ──────────────────────────────────────────────
 // 评论折叠/隐藏
 // ──────────────────────────────────────────────
 
@@ -2153,6 +2248,12 @@ export function foldEl(
     foldElDiv.dataset.ruozhiMid = String(info.mid || "");
     foldElDiv.dataset.ruozhiSeverity = verdict.severity;
     foldElDiv.dataset.ruozhiUname = info.uname;
+
+    record(
+      "info",
+      TAG,
+      `折叠: ${info.uname} (mid=${info.mid}) [${verdict.severity}] ${verdict.reason}`,
+    );
 
     // clean 模式：隐藏原评论上的拉黑/举报按钮（它们在 fold wrapper 之外）
     if (style === "clean") {
@@ -2300,6 +2401,11 @@ export function hideEl(
       h.dataset.ruozhiMid = String(meta.mid || "");
       h.dataset.ruozhiSeverity = meta.severity;
       if (meta.uname) h.dataset.ruozhiUname = meta.uname;
+      record(
+        "info",
+        TAG,
+        `隐藏: ${meta.uname ?? ""} (mid=${meta.mid}) [${meta.severity}]`,
+      );
     }
     // 同时隐藏已注入的举报/拉黑按钮
     const btns = (el as any).__ruozhiBtns as HTMLElement[] | undefined;

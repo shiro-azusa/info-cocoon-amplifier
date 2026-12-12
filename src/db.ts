@@ -6,6 +6,7 @@ import { openDB, type IDBPDatabase } from "idb";
 import type { BlacklistRecord, CacheEntry, AIVerdict } from "./types";
 import { getConfig } from "./config";
 import { log, warn } from "./debug";
+import { record as recordLog } from "./logger";
 import { strHash } from "./dom-utils";
 import { UNKNOWN_UNAME } from "./comment-extractor";
 
@@ -120,6 +121,7 @@ export async function syncBlockToBilibili(mid: number): Promise<boolean> {
           if (json.code === 0) {
             markSyncedToBilibili(mid);
             console.log(`[ruozhi-filter] 已同步拉黑 UID ${mid} 到 B 站`);
+            recordLog("info", "[ruozhi-filter]", `同步拉黑到 B 站: UID ${mid}`);
             resolve(true);
             return;
           }
@@ -170,6 +172,7 @@ export async function syncUnblockFromBilibili(mid: number): Promise<void> {
             // 解除成功后清掉去重标记，之后再判违规仍可重新同步
             unmarkSyncedToBilibili(mid);
             console.log(`[ruozhi-filter] 已同步解除 B站拉黑 UID ${mid}`);
+            recordLog("info", "[ruozhi-filter]", `同步解除 B站拉黑: UID ${mid}`);
           } else {
             console.warn(`[ruozhi-filter] 同步解除失败: ${json.code} ${json.message}`);
           }
@@ -374,6 +377,11 @@ export async function addToBlacklist(record: BlacklistRecord): Promise<void> {
   const key = record.mid > 0 ? record.mid : uid;
   const entry = { ...record, mid: key, uid };
   await db.put("blacklist", entry);
+  recordLog(
+    "info",
+    "[ruozhi-filter]",
+    `加入黑名单: ${record.uname} (mid=${record.mid}) ${record.reason}`,
+  );
   // 同步更新内存
   if (memoryCacheReady) {
     blByMid.set(key, entry);
@@ -397,6 +405,7 @@ export async function removeFromBlacklist(mid: number): Promise<void> {
     if (record.uid) blByUid.delete(record.uid);
   }
   await db.delete("blacklist", mid);
+  recordLog("info", "[ruozhi-filter]", `移除黑名单: mid=${mid}`);
 }
 
 /** 获取黑名单总数 */
