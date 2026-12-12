@@ -20,6 +20,8 @@ import {
   setDynamicHitHandler,
   checkUserDynamicsNow,
   probeDynamicRouting,
+  probeRelation,
+  probeCommentPermission,
 } from "./dynamic-check";
 
 const TAG = "[ruozhi-filter]";
@@ -442,6 +444,10 @@ export function startDOMScanner(): void {
   };
   // 动态评论区路由探测：打印 type/oid 与第一条动态的评论抓取结果
   uw.__ruozhi_dynamic_probe = (mid: number) => probeDynamicRouting(mid);
+  // 关系探测：确认「是否被对方拉黑」的字段
+  uw.__ruozhi_relation_probe = (mid: number) => probeRelation(mid);
+  // 评论权限探测：确认「仅关注7天可评论 / 关闭评论」的字段
+  uw.__ruozhi_comment_perm_probe = (mid: number) => probeCommentPermission(mid);
 
   // 动态命中回调：登记到内存集合，然后立刻重扫（折叠当前页上该作者的评论）
   setDynamicHitHandler(async (hit) => {

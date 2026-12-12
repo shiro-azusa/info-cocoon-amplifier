@@ -795,6 +795,10 @@ function buildPanelHTML(config: FilterConfig): string {
           同时检查动态底下的评论区（最近 3 条动态、每条前 2 条评论）
         </label>
       </div>
+      <div style="margin-top:8px;margin-left:24px">
+        <div style="font-size:12px;color:${COLOR.secondary};margin-bottom:4px">评论区专用关键词（为空则复用上面的关键词）</div>
+        <textarea id="ruozhi-dyn-comment-keywords" rows="3" style="width:100%;padding:8px;border:1px solid ${COLOR.border};border-radius:4px;font-size:12px;color:${COLOR.text};background:${COLOR.surface};resize:vertical;box-sizing:border-box;line-height:1.6;font-family:${FONT};outline:none;color-scheme:${COLOR === THEMES.dark ? "dark" : "light"}">${esc((config.dynamicCommentKeywords ?? []).join("\n"))}</textarea>
+      </div>
       <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者（开启评论区检查后降为 3 个），串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code>，探测评论区路由执行 <code>__ruozhi_dynamic_probe(UID)</code></div>
     </div>
 
@@ -1155,6 +1159,12 @@ function bindPanelEvents(
         dynamicCheckComments:
             (root.querySelector("#ruozhi-dyn-comments") as HTMLInputElement)
                 ?.checked ?? false,
+        dynamicCommentKeywords:
+            ((root.querySelector("#ruozhi-dyn-comment-keywords") as HTMLTextAreaElement)
+                ?.value ?? "")
+                .split("\n")
+                .map((s) => s.trim())
+                .filter(Boolean),
       };
       saveConfig(newConfig);
       onConfigChange(newConfig);

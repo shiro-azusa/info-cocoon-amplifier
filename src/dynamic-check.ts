@@ -192,9 +192,18 @@ export function enqueueDynamicCheck(mid: number): void {
   if (!mid || mid <= 0) return;
 
   const cfg = getConfig();
-  if (!cfg.enableDynamicKeyword) return;
-  const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
-  if (keywords.length === 0) return;
+  const textKeywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+  const commentKeywords = (cfg.dynamicCommentKeywords ?? [])
+    .filter((k) => k && k.trim());
+  // 评论区关键词为空时回退到正文关键词，保持老用户行为不变
+  const effCommentKeywords =
+    commentKeywords.length > 0 ? commentKeywords : textKeywords;
+
+  const hasText = cfg.enableDynamicKeyword && textKeywords.length > 0;
+  const hasComment =
+    cfg.dynamicCheckComments && effCommentKeywords.length > 0;
+  // ★ 解耦：正文与评论区各自独立，任一个启用就排队检查
+  if (!hasText && !hasComment) return;
 
   if (queued.has(mid)) return;
   // 已经查过（命中或干净）就不必再排队
@@ -268,7 +277,12 @@ export async function checkUserDynamics(
   }
 
   const cfg = getConfig();
-  const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+  const textKeywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+  const commentKeywords = (cfg.dynamicCommentKeywords ?? [])
+    .filter((k) => k && k.trim());
+  // 评论区关键词为空时回退到正文关键词，保持老行为
+  const effCommentKeywords =
+    commentKeywords.length > 0 ? commentKeywords : textKeywords;
 
   let items: DynamicItem[];
   try {
@@ -287,12 +301,15 @@ export async function checkUserDynamics(
 
   stats.checked++;
 
-  // ① 动态正文
+  // ① 动态正文（仅当启用正文检测）
   const allTexts = items.flatMap((it) => it.texts);
-  let matched = matchKeywords(allTexts, keywords);
+  let matched =
+    cfg.enableDynamicKeyword && textKeywords.length > 0
+      ? matchKeywords(allTexts, textKeywords)
+      : null;
 
   // ② 动态评论区（独立开关；正文未命中才继续，省请求）
-  if (!matched && cfg.dynamicCheckComments) {
+  if (!matched && cfg.dynamicCheckComments && effCommentKeywords.length > 0) {
     for (const item of items.slice(0, COMMENT_DYNAMIC_LIMIT)) {
       let commentTexts: string[];
       try {
@@ -302,7 +319,7 @@ export async function checkUserDynamics(
         continue;
       }
       if (commentTexts.length === 0) continue;
-      const hit = matchKeywords(commentTexts, keywords);
+      const hit = matchKeywords(commentTexts, effCommentKeywords);
       if (hit) {
         matched = { keyword: hit.keyword, excerpt: `[评论] ${hit.excerpt}` };
         break;
@@ -363,6 +380,88 @@ export async function probeDynamicRouting(mid: number): Promise<void> {
   if (items.length > 0) {
     const comments = await fetchDynamicComments(items[0]);
     console.log(`#0 评论抓取结果（${comments.length} 条）:`, comments);
+  }
+  console.groupEnd();
+}
+
+// ── 新检测探针（字段尚未确定，先摸清接口） ──
+
+/**
+ * 调试入口：探测「是否被对方拉黑」的关系字段。
+ * 依次打印 x/relation、x/relation/stat、x/space/acc/info 的原始响应，
+ * 从里面对照「已拉黑」的 attribute/字段。
+ */
+export async function probeRelation(mid: number): Promise<void> {
+  console.group(`[ruozhi-filter] UID ${mid} 关系探测`);
+  const referer = `https://space.bilibili.com/${mid}`;
+
+  const dump = async (label: string, url: string) => {
+    try {
+      const res = await gmFetch(url, { headers: { Referer: referer } });
+      const json: any = await res.json();
+      console.log(label, JSON.stringify(json).slice(0, 1600));
+    } catch (e) {
+      console.warn(label, "失败:", e);
+    }
+  };
+
+  await dump(
+    "x/relation",
+    `https://api.bilibili.com/x/relation?fid=${mid}`,
+  );
+  await dump(
+    "x/relation/stat",
+    `https://api.bilibili.com/x/relation/stat?vmid=${mid}`,
+  );
+  await dump(
+    "x/space/acc/info",
+    `https://api.bilibili.com/x/space/acc/info?mid=${mid}`,
+  );
+  console.groupEnd();
+}
+
+/**
+ * 调试入口：探测「评论权限」（仅关注7天可评论 / 关闭评论区 / 仅UP关注可评论）。
+ * 取该用户最新一条动态，打印 x/v2/reply 的原始响应，从里面对照权限字段。
+ */
+export async function probeCommentPermission(mid: number): Promise<void> {
+  console.group(`[ruozhi-filter] UID ${mid} 评论权限探测`);
+  const referer = "https://t.bilibili.com/";
+
+  let items: DynamicItem[];
+  try {
+    items = await fetchDynamics(mid, true);
+  } catch (e) {
+    console.warn("拉取动态失败:", e);
+    console.groupEnd();
+    return;
+  }
+  if (items.length === 0) {
+    console.log("该用户没有动态");
+    console.groupEnd();
+    return;
+  }
+
+  const first = items[0];
+  const attempts: Array<{ type: string; oid: string }> = [];
+  if (first.commentType && first.commentOid) {
+    attempts.push({ type: first.commentType, oid: first.commentOid });
+  }
+  if (first.dynamicId) {
+    attempts.push({ type: "11", oid: first.dynamicId });
+    attempts.push({ type: "17", oid: first.dynamicId });
+  }
+
+  for (const { type, oid } of attempts) {
+    const url =
+      `https://api.bilibili.com/x/v2/reply?type=${type}&oid=${oid}&pn=1&ps=1`;
+    try {
+      const res = await gmFetch(url, { headers: { Referer: referer } });
+      const json: any = await res.json();
+      console.log(`type=${type} oid=${oid}`, JSON.stringify(json).slice(0, 1600));
+    } catch (e) {
+      console.warn(`type=${type} oid=${oid} 失败:`, e);
+    }
   }
   console.groupEnd();
 }

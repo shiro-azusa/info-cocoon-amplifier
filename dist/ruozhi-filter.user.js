@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.10
+// @version      0.6.11
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -157,7 +157,8 @@ JSON 输出严格规则（必须严格遵守）：
     enableDynamicKeyword: false,
     dynamicKeywords: [],
     dynamicHitAction: "fold",
-    dynamicCheckComments: false
+    dynamicCheckComments: false,
+    dynamicCommentKeywords: []
   };
   const STORAGE_KEY = "ruozhi-log";
   const LIMIT = 300;
@@ -2959,9 +2960,12 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
   function enqueueDynamicCheck(mid) {
     if (!mid || mid <= 0) return;
     const cfg = getConfig();
-    if (!cfg.enableDynamicKeyword) return;
-    const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
-    if (keywords.length === 0) return;
+    const textKeywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+    const commentKeywords = (cfg.dynamicCommentKeywords ?? []).filter((k) => k && k.trim());
+    const effCommentKeywords = commentKeywords.length > 0 ? commentKeywords : textKeywords;
+    const hasText = cfg.enableDynamicKeyword && textKeywords.length > 0;
+    const hasComment = cfg.dynamicCheckComments && effCommentKeywords.length > 0;
+    if (!hasText && !hasComment) return;
     if (queued.has(mid)) return;
     if (readCache(mid)) return;
     if (!takeSessionSlot()) {
@@ -3015,7 +3019,9 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       }
     }
     const cfg = getConfig();
-    const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+    const textKeywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+    const commentKeywords = (cfg.dynamicCommentKeywords ?? []).filter((k) => k && k.trim());
+    const effCommentKeywords = commentKeywords.length > 0 ? commentKeywords : textKeywords;
     let items;
     try {
       items = await fetchDynamics(mid, cfg.dynamicCheckComments === true);
@@ -3028,8 +3034,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       };
     }
     const allTexts = items.flatMap((it) => it.texts);
-    let matched = matchKeywords(allTexts, keywords);
-    if (!matched && cfg.dynamicCheckComments) {
+    let matched = cfg.enableDynamicKeyword && textKeywords.length > 0 ? matchKeywords(allTexts, textKeywords) : null;
+    if (!matched && cfg.dynamicCheckComments && effCommentKeywords.length > 0) {
       for (const item of items.slice(0, COMMENT_DYNAMIC_LIMIT)) {
         let commentTexts;
         try {
@@ -3039,7 +3045,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           continue;
         }
         if (commentTexts.length === 0) continue;
-        const hit = matchKeywords(commentTexts, keywords);
+        const hit = matchKeywords(commentTexts, effCommentKeywords);
         if (hit) {
           matched = { keyword: hit.keyword, excerpt: `[评论] ${hit.excerpt}` };
           break;
@@ -3087,6 +3093,69 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     if (items.length > 0) {
       const comments = await fetchDynamicComments(items[0]);
       console.log(`#0 评论抓取结果（${comments.length} 条）:`, comments);
+    }
+    console.groupEnd();
+  }
+  async function probeRelation(mid) {
+    console.group(`[ruozhi-filter] UID ${mid} 关系探测`);
+    const referer = `https://space.bilibili.com/${mid}`;
+    const dump = async (label, url) => {
+      try {
+        const res = await gmFetch(url, { headers: { Referer: referer } });
+        const json = await res.json();
+        console.log(label, JSON.stringify(json).slice(0, 1600));
+      } catch (e) {
+        console.warn(label, "失败:", e);
+      }
+    };
+    await dump(
+      "x/relation",
+      `https://api.bilibili.com/x/relation?fid=${mid}`
+    );
+    await dump(
+      "x/relation/stat",
+      `https://api.bilibili.com/x/relation/stat?vmid=${mid}`
+    );
+    await dump(
+      "x/space/acc/info",
+      `https://api.bilibili.com/x/space/acc/info?mid=${mid}`
+    );
+    console.groupEnd();
+  }
+  async function probeCommentPermission(mid) {
+    console.group(`[ruozhi-filter] UID ${mid} 评论权限探测`);
+    const referer = "https://t.bilibili.com/";
+    let items;
+    try {
+      items = await fetchDynamics(mid, true);
+    } catch (e) {
+      console.warn("拉取动态失败:", e);
+      console.groupEnd();
+      return;
+    }
+    if (items.length === 0) {
+      console.log("该用户没有动态");
+      console.groupEnd();
+      return;
+    }
+    const first = items[0];
+    const attempts = [];
+    if (first.commentType && first.commentOid) {
+      attempts.push({ type: first.commentType, oid: first.commentOid });
+    }
+    if (first.dynamicId) {
+      attempts.push({ type: "11", oid: first.dynamicId });
+      attempts.push({ type: "17", oid: first.dynamicId });
+    }
+    for (const { type, oid } of attempts) {
+      const url = `https://api.bilibili.com/x/v2/reply?type=${type}&oid=${oid}&pn=1&ps=1`;
+      try {
+        const res = await gmFetch(url, { headers: { Referer: referer } });
+        const json = await res.json();
+        console.log(`type=${type} oid=${oid}`, JSON.stringify(json).slice(0, 1600));
+      } catch (e) {
+        console.warn(`type=${type} oid=${oid} 失败:`, e);
+      }
     }
     console.groupEnd();
   }
@@ -3571,6 +3640,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       return res;
     };
     uw.__ruozhi_dynamic_probe = (mid) => probeDynamicRouting(mid);
+    uw.__ruozhi_relation_probe = (mid) => probeRelation(mid);
+    uw.__ruozhi_comment_perm_probe = (mid) => probeCommentPermission(mid);
     setDynamicHitHandler(async (hit) => {
       dynamicHitMids.set(hit.mid, {
         keyword: hit.keyword,
@@ -4221,6 +4292,10 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           同时检查动态底下的评论区（最近 3 条动态、每条前 2 条评论）
         </label>
       </div>
+      <div style="margin-top:8px;margin-left:24px">
+        <div style="font-size:12px;color:${COLOR.secondary};margin-bottom:4px">评论区专用关键词（为空则复用上面的关键词）</div>
+        <textarea id="ruozhi-dyn-comment-keywords" rows="3" style="width:100%;padding:8px;border:1px solid ${COLOR.border};border-radius:4px;font-size:12px;color:${COLOR.text};background:${COLOR.surface};resize:vertical;box-sizing:border-box;line-height:1.6;font-family:${FONT};outline:none;color-scheme:${COLOR === THEMES.dark ? "dark" : "light"}">${esc((config.dynamicCommentKeywords ?? []).join("\n"))}</textarea>
+      </div>
       <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者（开启评论区检查后降为 3 个），串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code>，探测评论区路由执行 <code>__ruozhi_dynamic_probe(UID)</code></div>
     </div>
 
@@ -4438,7 +4513,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       exportLogsToClipboard();
     });
     (_e = root.querySelector("#ruozhi-save")) == null ? void 0 : _e.addEventListener("click", () => {
-      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p2, _q2, _r2, _s, _t, _u, _v, _w, _x, _y, _z, _A, _B, _C, _D, _E;
+      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p2, _q2, _r2, _s, _t, _u, _v, _w, _x, _y, _z, _A, _B, _C, _D, _E, _F;
       let storedConfig = {};
       try {
         storedConfig = JSON.parse(GM_getValue("ruozhi-config", "{}"));
@@ -4491,7 +4566,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         enableDynamicKeyword: ((_B = root.querySelector("#ruozhi-dyn-enable")) == null ? void 0 : _B.checked) ?? false,
         dynamicKeywords: (((_C = root.querySelector("#ruozhi-dyn-keywords")) == null ? void 0 : _C.value) ?? "").split("\n").map((s) => s.trim()).filter(Boolean),
         dynamicHitAction: ((_D = root.querySelector("#ruozhi-dyn-action")) == null ? void 0 : _D.value) ?? "fold",
-        dynamicCheckComments: ((_E = root.querySelector("#ruozhi-dyn-comments")) == null ? void 0 : _E.checked) ?? false
+        dynamicCheckComments: ((_E = root.querySelector("#ruozhi-dyn-comments")) == null ? void 0 : _E.checked) ?? false,
+        dynamicCommentKeywords: (((_F = root.querySelector("#ruozhi-dyn-comment-keywords")) == null ? void 0 : _F.value) ?? "").split("\n").map((s) => s.trim()).filter(Boolean)
       };
       saveConfig(newConfig);
       onConfigChange(newConfig);
