@@ -2794,6 +2794,19 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
   const queue = [];
   const queued = /* @__PURE__ */ new Set();
   let pumping = false;
+  const SESSION_LIMIT = 10;
+  let sessionUrl = "";
+  let sessionCount = 0;
+  function takeSessionSlot() {
+    const url = location.href;
+    if (url !== sessionUrl) {
+      sessionUrl = url;
+      sessionCount = 0;
+    }
+    if (sessionCount >= SESSION_LIMIT) return false;
+    sessionCount++;
+    return true;
+  }
   function enqueueDynamicCheck(mid) {
     if (!mid || mid <= 0) return;
     const cfg = getConfig();
@@ -2802,6 +2815,10 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     if (keywords.length === 0) return;
     if (queued.has(mid)) return;
     if (readCache(mid)) return;
+    if (!takeSessionSlot()) {
+      log(TAG$4, `本页检查额度已用完（${SESSION_LIMIT}），跳过 UID ${mid}`);
+      return;
+    }
     queued.add(mid);
     queue.push(mid);
     void pump();

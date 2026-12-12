@@ -152,6 +152,31 @@ const queue: number[] = [];
 const queued = new Set<number>();
 let pumping = false;
 
+/**
+ * 每个页面最多检查多少个新作者。
+ * 一进评论区就有 20 个新作者，如果全查就是 20 次请求 —— 风控风险太高。
+ * 额度按 URL 重置：换视频/翻页会重新获得额度。
+ */
+const SESSION_LIMIT = 10;
+let sessionUrl = "";
+let sessionCount = 0;
+
+function takeSessionSlot(): boolean {
+  const url = location.href;
+  if (url !== sessionUrl) {
+    sessionUrl = url;
+    sessionCount = 0;
+  }
+  if (sessionCount >= SESSION_LIMIT) return false;
+  sessionCount++;
+  return true;
+}
+
+/** 当前页已用掉的检查额度（诊断用） */
+export function getDynamicSessionUsage(): { used: number; limit: number } {
+  return { used: sessionCount, limit: SESSION_LIMIT };
+}
+
 /** 排队检查一个用户（重复调用会自动去重） */
 export function enqueueDynamicCheck(mid: number): void {
   if (!mid || mid <= 0) return;
@@ -164,6 +189,11 @@ export function enqueueDynamicCheck(mid: number): void {
   if (queued.has(mid)) return;
   // 已经查过（命中或干净）就不必再排队
   if (readCache(mid)) return;
+
+  if (!takeSessionSlot()) {
+    log(TAG, `本页检查额度已用完（${SESSION_LIMIT}），跳过 UID ${mid}`);
+    return;
+  }
 
   queued.add(mid);
   queue.push(mid);
