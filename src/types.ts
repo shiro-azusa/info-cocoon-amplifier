@@ -215,6 +215,8 @@ export interface FilterConfig {
     dynamicKeywords: string[];
     /** 动态命中后的动作 */
     dynamicHitAction: "fold" | "blacklist" | "blacklist_sync";
+    /** [测试版] 是否也检查评论作者动态底下的评论区（每条动态前 2 条） */
+    dynamicCheckComments: boolean;
 }
 
 /** AI判定结果: 单条评论的违规判定 */
@@ -362,4 +364,5 @@ export const DEFAULT_CONFIG: FilterConfig = {
     enableDynamicKeyword: false,
     dynamicKeywords: [],
     dynamicHitAction: "fold",
+    dynamicCheckComments: false,
 };

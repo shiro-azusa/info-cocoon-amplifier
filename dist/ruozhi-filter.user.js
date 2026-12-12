@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.9
+// @version      0.6.10
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -156,7 +156,8 @@ JSON 输出严格规则（必须严格遵守）：
     syncUnblock: false,
     enableDynamicKeyword: false,
     dynamicKeywords: [],
-    dynamicHitAction: "fold"
+    dynamicHitAction: "fold",
+    dynamicCheckComments: false
   };
   const STORAGE_KEY = "ruozhi-log";
   const LIMIT = 300;
@@ -2875,6 +2876,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
   const TAG$4 = "[ruozhi-filter/dynamic]";
   const CHECK_LIMIT = 10;
   const RATE_MS = 600;
+  const COMMENT_COUNT = 2;
+  const COMMENT_DYNAMIC_LIMIT = 3;
   const CACHE_KEY = "ruozhi-dynamic-cache";
   const CACHE_TTL = 24 * 60 * 60 * 1e3;
   const CACHE_LIMIT = 2e3;
@@ -2937,7 +2940,9 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
   const queue = [];
   const queued = /* @__PURE__ */ new Set();
   let pumping = false;
-  const SESSION_LIMIT = 10;
+  function sessionLimit() {
+    return getConfig().dynamicCheckComments ? 3 : 10;
+  }
   let sessionUrl = "";
   let sessionCount = 0;
   function takeSessionSlot() {
@@ -2946,7 +2951,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       sessionUrl = url;
       sessionCount = 0;
     }
-    if (sessionCount >= SESSION_LIMIT) return false;
+    const limit = sessionLimit();
+    if (sessionCount >= limit) return false;
     sessionCount++;
     return true;
   }
@@ -2959,7 +2965,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     if (queued.has(mid)) return;
     if (readCache(mid)) return;
     if (!takeSessionSlot()) {
-      log(TAG$4, `本页检查额度已用完（${SESSION_LIMIT}），跳过 UID ${mid}`);
+      log(TAG$4, `本页检查额度已用完（${sessionLimit()}），跳过 UID ${mid}`);
       return;
     }
     queued.add(mid);
@@ -3008,9 +3014,11 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         return { status: "clean", count: 0, sample: [] };
       }
     }
-    let texts;
+    const cfg = getConfig();
+    const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+    let items;
     try {
-      texts = await fetchDynamicTexts(mid);
+      items = await fetchDynamics(mid, cfg.dynamicCheckComments === true);
     } catch (e) {
       return {
         status: "failed",
@@ -3019,9 +3027,26 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         sample: []
       };
     }
-    const cfg = getConfig();
-    const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
-    const matched = matchKeywords(texts, keywords);
+    const allTexts = items.flatMap((it) => it.texts);
+    let matched = matchKeywords(allTexts, keywords);
+    if (!matched && cfg.dynamicCheckComments) {
+      for (const item of items.slice(0, COMMENT_DYNAMIC_LIMIT)) {
+        let commentTexts;
+        try {
+          commentTexts = await fetchDynamicComments(item);
+        } catch (e) {
+          warn(TAG$4, `取动态评论失败 dynamicId=${item.dynamicId}:`, e);
+          continue;
+        }
+        if (commentTexts.length === 0) continue;
+        const hit = matchKeywords(commentTexts, keywords);
+        if (hit) {
+          matched = { keyword: hit.keyword, excerpt: `[评论] ${hit.excerpt}` };
+          break;
+        }
+        await sleep(400);
+      }
+    }
     if (matched) {
       writeCache(mid, {
         ts: Date.now(),
@@ -3032,12 +3057,12 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       return {
         status: "hit",
         hit: { mid, keyword: matched.keyword, excerpt: matched.excerpt },
-        count: texts.length,
-        sample: texts.slice(0, 3)
+        count: allTexts.length,
+        sample: allTexts.slice(0, 3)
       };
     }
     writeCache(mid, { ts: Date.now(), status: "clean" });
-    return { status: "clean", count: texts.length, sample: texts.slice(0, 3) };
+    return { status: "clean", count: allTexts.length, sample: allTexts.slice(0, 3) };
   }
   async function checkUserDynamicsNow(mid) {
     try {
@@ -3051,39 +3076,80 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       };
     }
   }
-  async function fetchDynamicTexts(mid) {
-    var _a, _b;
+  async function probeDynamicRouting(mid) {
+    const items = await fetchDynamics(mid, true);
+    console.group(`[ruozhi-filter/dynamic] UID ${mid} 路由探测`);
+    items.slice(0, COMMENT_DYNAMIC_LIMIT).forEach((it, i) => {
+      console.log(
+        `#${i} dynamicId=${it.dynamicId} commentType=${it.commentType || "(空)"} commentOid=${it.commentOid} texts=${it.texts.length}`
+      );
+    });
+    if (items.length > 0) {
+      const comments = await fetchDynamicComments(items[0]);
+      console.log(`#0 评论抓取结果（${comments.length} 条）:`, comments);
+    }
+    console.groupEnd();
+  }
+  async function fetchDynamics(mid, preferPolymer = false) {
     const errors = [];
     const referer = `https://space.bilibili.com/${mid}/dynamic`;
-    try {
-      const url = `https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/space_history?host_uid=${mid}&offset_dynamic_id=0&need_top=1`;
-      const res = await gmFetch(url, { headers: { Referer: referer } });
-      const json = await res.json();
-      if ((json == null ? void 0 : json.code) === 0 && Array.isArray((_a = json == null ? void 0 : json.data) == null ? void 0 : _a.cards)) {
-        const texts = json.data.cards.slice(0, CHECK_LIMIT).flatMap((card) => extractLegacyCard(card));
-        log(TAG$4, `老接口 OK: UID ${mid}, ${json.data.cards.length} 张卡, ${texts.length} 条文案`);
-        return texts;
+    const tryLegacy = async () => {
+      var _a;
+      try {
+        const url = `https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/space_history?host_uid=${mid}&offset_dynamic_id=0&need_top=1`;
+        const res = await gmFetch(url, { headers: { Referer: referer } });
+        const json = await res.json();
+        if ((json == null ? void 0 : json.code) === 0 && Array.isArray((_a = json == null ? void 0 : json.data) == null ? void 0 : _a.cards)) {
+          const items = json.data.cards.slice(0, CHECK_LIMIT).map((card) => legacyCardToItem(card));
+          log(TAG$4, `老接口 OK: UID ${mid}, ${items.length} 条动态`);
+          return items;
+        }
+        errors.push(`old code=${(json == null ? void 0 : json.code) ?? "?"} ${(json == null ? void 0 : json.message) ?? ""}`);
+      } catch (e) {
+        errors.push(`old ${e instanceof Error ? e.message : String(e)}`);
       }
-      errors.push(`old code=${(json == null ? void 0 : json.code) ?? "?"} ${(json == null ? void 0 : json.message) ?? ""}`);
-    } catch (e) {
-      errors.push(`old ${e instanceof Error ? e.message : String(e)}`);
-    }
-    try {
-      const url = `https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid=${mid}&timezone_offset=-480`;
-      const res = await gmFetch(url, { headers: { Referer: referer } });
-      const json = await res.json();
-      if ((json == null ? void 0 : json.code) === 0 && Array.isArray((_b = json == null ? void 0 : json.data) == null ? void 0 : _b.items)) {
-        const texts = json.data.items.slice(0, CHECK_LIMIT).flatMap((item) => extractPolymerItem(item));
-        log(TAG$4, `新接口 OK: UID ${mid}, ${json.data.items.length} 条动态, ${texts.length} 条文案`);
-        return texts;
+      return null;
+    };
+    const tryPolymer = async () => {
+      var _a;
+      try {
+        const url = `https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid=${mid}&timezone_offset=-480`;
+        const res = await gmFetch(url, { headers: { Referer: referer } });
+        const json = await res.json();
+        if ((json == null ? void 0 : json.code) === 0 && Array.isArray((_a = json == null ? void 0 : json.data) == null ? void 0 : _a.items)) {
+          const items = json.data.items.slice(0, CHECK_LIMIT).map((item) => polymerItemToItem(item));
+          log(TAG$4, `新接口 OK: UID ${mid}, ${items.length} 条动态`);
+          return items;
+        }
+        errors.push(`new code=${(json == null ? void 0 : json.code) ?? "?"} ${(json == null ? void 0 : json.message) ?? ""}`);
+      } catch (e) {
+        errors.push(`new ${e instanceof Error ? e.message : String(e)}`);
       }
-      errors.push(`new code=${(json == null ? void 0 : json.code) ?? "?"} ${(json == null ? void 0 : json.message) ?? ""}`);
-    } catch (e) {
-      errors.push(`new ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    };
+    if (preferPolymer) {
+      return await tryPolymer() ?? await tryLegacy() ?? (() => {
+        throw new Error(errors.join(" | "));
+      })();
     }
-    throw new Error(errors.join(" | "));
+    return await tryLegacy() ?? await tryPolymer() ?? (() => {
+      throw new Error(errors.join(" | "));
+    })();
   }
-  function extractLegacyCard(card) {
+  function legacyCardToItem(card) {
+    const desc = (card == null ? void 0 : card.desc) ?? {};
+    const dynamicId = String(
+      desc.dynamic_id_str ?? desc.dynamic_id ?? desc.rid ?? ""
+    );
+    return {
+      dynamicId,
+      commentType: "",
+      // 老接口没有可靠的评论区 type，交给评论请求里的回退组合
+      commentOid: dynamicId,
+      texts: extractLegacyCardTexts(card)
+    };
+  }
+  function extractLegacyCardTexts(card) {
     const out = [];
     const push = (v) => {
       if (typeof v === "string" && v.trim()) out.push(v.trim());
@@ -3107,7 +3173,17 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     }
     return out;
   }
-  function extractPolymerItem(item) {
+  function polymerItemToItem(item) {
+    const dynamicId = String((item == null ? void 0 : item.id_str) ?? "");
+    const basic = (item == null ? void 0 : item.basic) ?? {};
+    return {
+      dynamicId,
+      commentType: String((basic == null ? void 0 : basic.comment_type) ?? ""),
+      commentOid: String((basic == null ? void 0 : basic.comment_id_str) ?? dynamicId),
+      texts: extractPolymerItemTexts(item)
+    };
+  }
+  function extractPolymerItemTexts(item) {
     var _a;
     const out = [];
     const push = (v) => {
@@ -3135,6 +3211,47 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     };
     collect(item == null ? void 0 : item.modules);
     if ((_a = item == null ? void 0 : item.orig) == null ? void 0 : _a.modules) collect(item.orig.modules);
+    return out;
+  }
+  async function fetchDynamicComments(item) {
+    const referer = "https://t.bilibili.com/";
+    const attempts = [];
+    if (item.commentType && item.commentOid) {
+      attempts.push({ type: item.commentType, oid: item.commentOid });
+    }
+    if (item.dynamicId) {
+      attempts.push({ type: "11", oid: item.dynamicId });
+      attempts.push({ type: "17", oid: item.dynamicId });
+    }
+    const tried = /* @__PURE__ */ new Set();
+    for (const { type, oid } of attempts) {
+      const key = `${type}:${oid}`;
+      if (tried.has(key) || !oid) continue;
+      tried.add(key);
+      const url = `https://api.bilibili.com/x/v2/reply?type=${type}&oid=${oid}&pn=1&ps=${COMMENT_COUNT}&sort=0`;
+      try {
+        const res = await gmFetch(url, { headers: { Referer: referer } });
+        const json = await res.json();
+        const texts = extractReplyTexts(json);
+        if ((json == null ? void 0 : json.code) === 0 && texts.length > 0) {
+          log(TAG$4, `评论接口 OK: type=${type} oid=${oid} ${texts.length} 条`);
+          return texts;
+        }
+      } catch (e) {
+        warn(TAG$4, `评论请求失败 type=${type} oid=${oid}:`, e);
+      }
+    }
+    return [];
+  }
+  function extractReplyTexts(json) {
+    var _a, _b;
+    const out = [];
+    const replies = (_a = json == null ? void 0 : json.data) == null ? void 0 : _a.replies;
+    if (!Array.isArray(replies)) return out;
+    for (const r of replies) {
+      const msg = (_b = r == null ? void 0 : r.content) == null ? void 0 : _b.message;
+      if (typeof msg === "string" && msg.trim()) out.push(msg.trim());
+    }
     return out;
   }
   function matchKeywords(texts, keywords) {
@@ -3453,6 +3570,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       if (res.sample.length) console.log("动态文案样本:", res.sample);
       return res;
     };
+    uw.__ruozhi_dynamic_probe = (mid) => probeDynamicRouting(mid);
     setDynamicHitHandler(async (hit) => {
       dynamicHitMids.set(hit.mid, {
         keyword: hit.keyword,
@@ -4097,7 +4215,13 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           <option value="blacklist_sync" ${sel(config.dynamicHitAction, "blacklist_sync")} style="${opt}">加入本地黑名单并同步 B 站</option>
         </select>
       </div>
-      <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者，串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code></div>
+      <div style="margin-top:8px">
+        <label style="${chkRow}">
+          <input id="ruozhi-dyn-comments" type="checkbox" ${cb(config.dynamicCheckComments)} style="accent-color:${COLOR.accent}">
+          同时检查动态底下的评论区（最近 3 条动态、每条前 2 条评论）
+        </label>
+      </div>
+      <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者（开启评论区检查后降为 3 个），串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code>，探测评论区路由执行 <code>__ruozhi_dynamic_probe(UID)</code></div>
     </div>
 
         <!-- B站黑名单同步 -->
@@ -4314,7 +4438,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       exportLogsToClipboard();
     });
     (_e = root.querySelector("#ruozhi-save")) == null ? void 0 : _e.addEventListener("click", () => {
-      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p2, _q2, _r2, _s, _t, _u, _v, _w, _x, _y, _z, _A, _B, _C, _D;
+      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p2, _q2, _r2, _s, _t, _u, _v, _w, _x, _y, _z, _A, _B, _C, _D, _E;
       let storedConfig = {};
       try {
         storedConfig = JSON.parse(GM_getValue("ruozhi-config", "{}"));
@@ -4366,7 +4490,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         syncUnblock: ((_A = root.querySelector("#ruozhi-sync-unblock")) == null ? void 0 : _A.checked) ?? false,
         enableDynamicKeyword: ((_B = root.querySelector("#ruozhi-dyn-enable")) == null ? void 0 : _B.checked) ?? false,
         dynamicKeywords: (((_C = root.querySelector("#ruozhi-dyn-keywords")) == null ? void 0 : _C.value) ?? "").split("\n").map((s) => s.trim()).filter(Boolean),
-        dynamicHitAction: ((_D = root.querySelector("#ruozhi-dyn-action")) == null ? void 0 : _D.value) ?? "fold"
+        dynamicHitAction: ((_D = root.querySelector("#ruozhi-dyn-action")) == null ? void 0 : _D.value) ?? "fold",
+        dynamicCheckComments: ((_E = root.querySelector("#ruozhi-dyn-comments")) == null ? void 0 : _E.checked) ?? false
       };
       saveConfig(newConfig);
       onConfigChange(newConfig);

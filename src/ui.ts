@@ -789,7 +789,13 @@ function buildPanelHTML(config: FilterConfig): string {
           <option value="blacklist_sync" ${sel(config.dynamicHitAction, "blacklist_sync")} style="${opt}">加入本地黑名单并同步 B 站</option>
         </select>
       </div>
-      <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者，串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code></div>
+      <div style="margin-top:8px">
+        <label style="${chkRow}">
+          <input id="ruozhi-dyn-comments" type="checkbox" ${cb(config.dynamicCheckComments)} style="accent-color:${COLOR.accent}">
+          同时检查动态底下的评论区（最近 3 条动态、每条前 2 条评论）
+        </label>
+      </div>
+      <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者（开启评论区检查后降为 3 个），串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code>，探测评论区路由执行 <code>__ruozhi_dynamic_probe(UID)</code></div>
     </div>
 
         <!-- B站黑名单同步 -->
@@ -1146,6 +1152,9 @@ function bindPanelEvents(
         dynamicHitAction:
             ((root.querySelector("#ruozhi-dyn-action") as HTMLSelectElement)
                 ?.value as FilterConfig["dynamicHitAction"]) ?? "fold",
+        dynamicCheckComments:
+            (root.querySelector("#ruozhi-dyn-comments") as HTMLInputElement)
+                ?.checked ?? false,
       };
       saveConfig(newConfig);
       onConfigChange(newConfig);

@@ -19,6 +19,7 @@ import {
   enqueueDynamicCheck,
   setDynamicHitHandler,
   checkUserDynamicsNow,
+  probeDynamicRouting,
 } from "./dynamic-check";
 
 const TAG = "[ruozhi-filter]";
@@ -439,6 +440,8 @@ export function startDOMScanner(): void {
     if (res.sample.length) console.log("动态文案样本:", res.sample);
     return res;
   };
+  // 动态评论区路由探测：打印 type/oid 与第一条动态的评论抓取结果
+  uw.__ruozhi_dynamic_probe = (mid: number) => probeDynamicRouting(mid);
 
   // 动态命中回调：登记到内存集合，然后立刻重扫（折叠当前页上该作者的评论）
   setDynamicHitHandler(async (hit) => {

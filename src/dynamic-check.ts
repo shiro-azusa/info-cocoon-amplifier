@@ -31,6 +31,12 @@ const CHECK_LIMIT = 10;
 /** 两次请求之间的最小间隔（毫秒），避免触发风控 */
 const RATE_MS = 600;
 
+/** 每个动态取前几条评论 */
+const COMMENT_COUNT = 2;
+
+/** 检查几条动态的评论区（1 动态列表 + N 评论 = 1+N 请求/作者） */
+const COMMENT_DYNAMIC_LIMIT = 3;
+
 /** 检查结果缓存 */
 const CACHE_KEY = "ruozhi-dynamic-cache";
 const CACHE_TTL = 24 * 60 * 60 * 1000;
@@ -155,9 +161,12 @@ let pumping = false;
 /**
  * 每个页面最多检查多少个新作者。
  * 一进评论区就有 20 个新作者，如果全查就是 20 次请求 —— 风控风险太高。
+ * 检查评论区时每个作者要多发 N 次请求，所以额度进一步收紧。
  * 额度按 URL 重置：换视频/翻页会重新获得额度。
  */
-const SESSION_LIMIT = 10;
+function sessionLimit(): number {
+  return getConfig().dynamicCheckComments ? 3 : 10;
+}
 let sessionUrl = "";
 let sessionCount = 0;
 
@@ -167,14 +176,15 @@ function takeSessionSlot(): boolean {
     sessionUrl = url;
     sessionCount = 0;
   }
-  if (sessionCount >= SESSION_LIMIT) return false;
+  const limit = sessionLimit();
+  if (sessionCount >= limit) return false;
   sessionCount++;
   return true;
 }
 
 /** 当前页已用掉的检查额度（诊断用） */
 export function getDynamicSessionUsage(): { used: number; limit: number } {
-  return { used: sessionCount, limit: SESSION_LIMIT };
+  return { used: sessionCount, limit: sessionLimit() };
 }
 
 /** 排队检查一个用户（重复调用会自动去重） */
@@ -191,7 +201,7 @@ export function enqueueDynamicCheck(mid: number): void {
   if (readCache(mid)) return;
 
   if (!takeSessionSlot()) {
-    log(TAG, `本页检查额度已用完（${SESSION_LIMIT}），跳过 UID ${mid}`);
+    log(TAG, `本页检查额度已用完（${sessionLimit()}），跳过 UID ${mid}`);
     return;
   }
 
@@ -257,9 +267,14 @@ export async function checkUserDynamics(
     }
   }
 
-  let texts: string[];
+  const cfg = getConfig();
+  const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+
+  let items: DynamicItem[];
   try {
-    texts = await fetchDynamicTexts(mid);
+    // 检查评论区时优先用新接口：它带 basic.comment_type / comment_id_str，
+    // 能给出更可靠的评论区路由；正文匹配仍走老接口优先。
+    items = await fetchDynamics(mid, cfg.dynamicCheckComments === true);
   } catch (e) {
     stats.failed++;
     return {
@@ -272,9 +287,29 @@ export async function checkUserDynamics(
 
   stats.checked++;
 
-  const cfg = getConfig();
-  const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
-  const matched = matchKeywords(texts, keywords);
+  // ① 动态正文
+  const allTexts = items.flatMap((it) => it.texts);
+  let matched = matchKeywords(allTexts, keywords);
+
+  // ② 动态评论区（独立开关；正文未命中才继续，省请求）
+  if (!matched && cfg.dynamicCheckComments) {
+    for (const item of items.slice(0, COMMENT_DYNAMIC_LIMIT)) {
+      let commentTexts: string[];
+      try {
+        commentTexts = await fetchDynamicComments(item);
+      } catch (e) {
+        warn(TAG, `取动态评论失败 dynamicId=${item.dynamicId}:`, e);
+        continue;
+      }
+      if (commentTexts.length === 0) continue;
+      const hit = matchKeywords(commentTexts, keywords);
+      if (hit) {
+        matched = { keyword: hit.keyword, excerpt: `[评论] ${hit.excerpt}` };
+        break;
+      }
+      await sleep(400);
+    }
+  }
 
   if (matched) {
     stats.hits++;
@@ -287,13 +322,13 @@ export async function checkUserDynamics(
     return {
       status: "hit",
       hit: { mid, keyword: matched.keyword, excerpt: matched.excerpt },
-      count: texts.length,
-      sample: texts.slice(0, 3),
+      count: allTexts.length,
+      sample: allTexts.slice(0, 3),
     };
   }
 
   writeCache(mid, { ts: Date.now(), status: "clean" });
-  return { status: "clean", count: texts.length, sample: texts.slice(0, 3) };
+  return { status: "clean", count: allTexts.length, sample: allTexts.slice(0, 3) };
 }
 
 /** 调试入口：强制查一次，不走缓存 */
@@ -313,55 +348,117 @@ export async function checkUserDynamicsNow(
   }
 }
 
-// ── 取动态文案 ──
+/**
+ * 调试入口：打印动态列表的评论区路由字段 + 第一条动态的评论抓取结果。
+ * 用于确认 B 站评论区的 type/oid 该怎么取。
+ */
+export async function probeDynamicRouting(mid: number): Promise<void> {
+  const items = await fetchDynamics(mid, true);
+  console.group(`[ruozhi-filter/dynamic] UID ${mid} 路由探测`);
+  items.slice(0, COMMENT_DYNAMIC_LIMIT).forEach((it, i) => {
+    console.log(
+      `#${i} dynamicId=${it.dynamicId} commentType=${it.commentType || "(空)"} commentOid=${it.commentOid} texts=${it.texts.length}`,
+    );
+  });
+  if (items.length > 0) {
+    const comments = await fetchDynamicComments(items[0]);
+    console.log(`#0 评论抓取结果（${comments.length} 条）:`, comments);
+  }
+  console.groupEnd();
+}
 
-async function fetchDynamicTexts(mid: number): Promise<string[]> {
+// ── 取动态（含评论区路由信息） ──
+
+interface DynamicItem {
+  /** 动态 id */
+  dynamicId: string;
+  /** 评论区 type（11=图文, 17=转发/纯文字, 1=视频…），可能为空 */
+  commentType: string;
+  /** 评论区 oid（basic.comment_id_str 或动态 id），可能为空 */
+  commentOid: string;
+  texts: string[];
+}
+
+/** 拉取动态列表；preferPolymer 时优先用新接口（带评论区路由 basic 字段） */
+async function fetchDynamics(mid: number, preferPolymer = false): Promise<DynamicItem[]> {
   const errors: string[] = [];
   const referer = `https://space.bilibili.com/${mid}/dynamic`;
 
-  // ① 老接口
-  try {
-    const url =
-      `https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/space_history` +
-      `?host_uid=${mid}&offset_dynamic_id=0&need_top=1`;
-    const res = await gmFetch(url, { headers: { Referer: referer } });
-    const json: any = await res.json();
-    if (json?.code === 0 && Array.isArray(json?.data?.cards)) {
-      const texts = json.data.cards
-        .slice(0, CHECK_LIMIT)
-        .flatMap((card: any) => extractLegacyCard(card));
-      log(TAG, `老接口 OK: UID ${mid}, ${json.data.cards.length} 张卡, ${texts.length} 条文案`);
-      return texts;
+  const tryLegacy = async (): Promise<DynamicItem[] | null> => {
+    try {
+      const url =
+        `https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/space_history` +
+        `?host_uid=${mid}&offset_dynamic_id=0&need_top=1`;
+      const res = await gmFetch(url, { headers: { Referer: referer } });
+      const json: any = await res.json();
+      if (json?.code === 0 && Array.isArray(json?.data?.cards)) {
+        const items = json.data.cards
+          .slice(0, CHECK_LIMIT)
+          .map((card: any) => legacyCardToItem(card));
+        log(TAG, `老接口 OK: UID ${mid}, ${items.length} 条动态`);
+        return items;
+      }
+      errors.push(`old code=${json?.code ?? "?"} ${json?.message ?? ""}`);
+    } catch (e) {
+      errors.push(`old ${e instanceof Error ? e.message : String(e)}`);
     }
-    errors.push(`old code=${json?.code ?? "?"} ${json?.message ?? ""}`);
-  } catch (e) {
-    errors.push(`old ${e instanceof Error ? e.message : String(e)}`);
-  }
+    return null;
+  };
 
-  // ② 新接口
-  try {
-    const url =
-      `https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space` +
-      `?host_mid=${mid}&timezone_offset=-480`;
-    const res = await gmFetch(url, { headers: { Referer: referer } });
-    const json: any = await res.json();
-    if (json?.code === 0 && Array.isArray(json?.data?.items)) {
-      const texts = json.data.items
-        .slice(0, CHECK_LIMIT)
-        .flatMap((item: any) => extractPolymerItem(item));
-      log(TAG, `新接口 OK: UID ${mid}, ${json.data.items.length} 条动态, ${texts.length} 条文案`);
-      return texts;
+  const tryPolymer = async (): Promise<DynamicItem[] | null> => {
+    try {
+      const url =
+        `https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space` +
+        `?host_mid=${mid}&timezone_offset=-480`;
+      const res = await gmFetch(url, { headers: { Referer: referer } });
+      const json: any = await res.json();
+      if (json?.code === 0 && Array.isArray(json?.data?.items)) {
+        const items = json.data.items
+          .slice(0, CHECK_LIMIT)
+          .map((item: any) => polymerItemToItem(item));
+        log(TAG, `新接口 OK: UID ${mid}, ${items.length} 条动态`);
+        return items;
+      }
+      errors.push(`new code=${json?.code ?? "?"} ${json?.message ?? ""}`);
+    } catch (e) {
+      errors.push(`new ${e instanceof Error ? e.message : String(e)}`);
     }
-    errors.push(`new code=${json?.code ?? "?"} ${json?.message ?? ""}`);
-  } catch (e) {
-    errors.push(`new ${e instanceof Error ? e.message : String(e)}`);
-  }
+    return null;
+  };
 
-  throw new Error(errors.join(" | "));
+  if (preferPolymer) {
+    return (
+      (await tryPolymer()) ??
+      (await tryLegacy()) ??
+      (() => {
+        throw new Error(errors.join(" | "));
+      })()
+    );
+  }
+  return (
+    (await tryLegacy()) ??
+    (await tryPolymer()) ??
+    (() => {
+      throw new Error(errors.join(" | "));
+    })()
+  );
 }
 
-/** 老接口：cards[].card 是一段 JSON 字符串 */
-function extractLegacyCard(card: any): string[] {
+/** 老接口：cards[].card 是一段 JSON 字符串，路由信息在 cards[].desc */
+function legacyCardToItem(card: any): DynamicItem {
+  const desc = card?.desc ?? {};
+  const dynamicId = String(
+    desc.dynamic_id_str ?? desc.dynamic_id ?? desc.rid ?? "",
+  );
+  return {
+    dynamicId,
+    commentType: "", // 老接口没有可靠的评论区 type，交给评论请求里的回退组合
+    commentOid: dynamicId,
+    texts: extractLegacyCardTexts(card),
+  };
+}
+
+function extractLegacyCardTexts(card: any): string[] {
   const out: string[] = [];
   const push = (v: unknown) => {
     if (typeof v === "string" && v.trim()) out.push(v.trim());
@@ -390,8 +487,20 @@ function extractLegacyCard(card: any): string[] {
   return out;
 }
 
+/** 新接口：items[] */
+function polymerItemToItem(item: any): DynamicItem {
+  const dynamicId = String(item?.id_str ?? "");
+  const basic = item?.basic ?? {};
+  return {
+    dynamicId,
+    commentType: String(basic?.comment_type ?? ""),
+    commentOid: String(basic?.comment_id_str ?? dynamicId),
+    texts: extractPolymerItemTexts(item),
+  };
+}
+
 /** 新接口：items[].modules.module_dynamic */
-function extractPolymerItem(item: any): string[] {
+function extractPolymerItemTexts(item: any): string[] {
   const out: string[] = [];
   const push = (v: unknown) => {
     if (typeof v === "string" && v.trim()) out.push(v.trim());
@@ -419,6 +528,62 @@ function extractPolymerItem(item: any): string[] {
 
   collect(item?.modules);
   if (item?.orig?.modules) collect(item.orig.modules);
+  return out;
+}
+
+// ── 取动态评论 ──
+
+/**
+ * 拉取一条动态的前 COMMENT_COUNT 条评论。
+ *
+ * ★ B 站动态评论区的路由很乱：图文用 comment_id_str + type=11，转发/纯文字
+ *   用动态 id + type=17。这里按「自带路由优先，回退常见组合」逐个尝试，
+ *   最多 3 次，避免刷屏风控。
+ */
+async function fetchDynamicComments(item: DynamicItem): Promise<string[]> {
+  const referer = "https://t.bilibili.com/";
+  const attempts: Array<{ type: string; oid: string }> = [];
+
+  if (item.commentType && item.commentOid) {
+    attempts.push({ type: item.commentType, oid: item.commentOid });
+  }
+  if (item.dynamicId) {
+    attempts.push({ type: "11", oid: item.dynamicId });
+    attempts.push({ type: "17", oid: item.dynamicId });
+  }
+
+  const tried = new Set<string>();
+  for (const { type, oid } of attempts) {
+    const key = `${type}:${oid}`;
+    if (tried.has(key) || !oid) continue;
+    tried.add(key);
+
+    const url =
+      `https://api.bilibili.com/x/v2/reply` +
+      `?type=${type}&oid=${oid}&pn=1&ps=${COMMENT_COUNT}&sort=0`;
+    try {
+      const res = await gmFetch(url, { headers: { Referer: referer } });
+      const json: any = await res.json();
+      const texts = extractReplyTexts(json);
+      if (json?.code === 0 && texts.length > 0) {
+        log(TAG, `评论接口 OK: type=${type} oid=${oid} ${texts.length} 条`);
+        return texts;
+      }
+    } catch (e) {
+      warn(TAG, `评论请求失败 type=${type} oid=${oid}:`, e);
+    }
+  }
+  return [];
+}
+
+function extractReplyTexts(json: any): string[] {
+  const out: string[] = [];
+  const replies = json?.data?.replies;
+  if (!Array.isArray(replies)) return out;
+  for (const r of replies) {
+    const msg = r?.content?.message;
+    if (typeof msg === "string" && msg.trim()) out.push(msg.trim());
+  }
   return out;
 }
 
