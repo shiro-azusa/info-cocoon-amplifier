@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.5
+// @version      0.6.6
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -17,6 +17,7 @@
 // @connect      localhost
 // @connect      127.0.0.1
 // @connect      api.bilibili.com
+// @connect      api.vc.bilibili.com
 // @grant        GM_deleteValue
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -152,7 +153,10 @@ JSON 输出严格规则（必须严格遵守）：
 仅输出明显具有引战/煽动意图的标题，边界案例倾向于放过。`,
     syncBlockMode: "off",
     syncBlockSeverities: ["high", "block"],
-    syncUnblock: false
+    syncUnblock: false,
+    enableDynamicKeyword: false,
+    dynamicKeywords: [],
+    dynamicHitAction: "fold"
   };
   let _devMode = false;
   function setDevMode(v) {
@@ -226,7 +230,7 @@ JSON 输出严格规则（必须严格遵守）：
     if (ctx.videoTitle) currentContext.videoTitle = ctx.videoTitle;
     if (ctx.videoDesc) currentContext.videoDesc = ctx.videoDesc;
   }
-  const TAG$a = "[ruozhi-filter]";
+  const TAG$b = "[ruozhi-filter]";
   const MAX_CORRECTIONS = 500;
   const REFINE_THRESHOLD = 20;
   const MAX_PROFILE_LENGTH = 2e3;
@@ -262,7 +266,7 @@ JSON 输出严格规则（必须严格遵守）：
       const newSinceLast = config.learningCorrections.length - (config.lastRefinedCount ?? 0);
       persist(config);
       log(
-        TAG$a,
+        TAG$b,
         `学习记录: ${entry.type} | 总${config.learningCorrections.length}条 | 新${newSinceLast}条 | 画像${config.learnedProfile ? "✓" : "✗"}`
       );
       if (newSinceLast >= REFINE_THRESHOLD && refineCallback && !refining) {
@@ -272,7 +276,7 @@ JSON 输出严格规则（必须严格遵守）：
         });
       }
     } catch (err) {
-      console.warn(TAG$a, " 学习记录失败:", err);
+      console.warn(TAG$b, " 学习记录失败:", err);
     }
   }
   function buildLearningPrompt() {
@@ -389,11 +393,11 @@ ${truncated.join("\n")}
       config.lastRefinedCount = ((_a = config.learningCorrections) == null ? void 0 : _a.length) ?? 0;
       persist(config);
       log(
-        TAG$a,
+        TAG$b,
         ` 画像已更新 (${trimmed.length}字) | 已处理${config.lastRefinedCount}条 | 新画像: ${trimmed.slice(0, 80)}…`
       );
     } catch (err) {
-      console.warn(TAG$a, " 画像保存失败:", err);
+      console.warn(TAG$b, " 画像保存失败:", err);
     }
   }
   function persist(config) {
@@ -402,10 +406,10 @@ ${truncated.join("\n")}
       GM_setValue("ruozhi-config", json);
       const verify = GM_getValue("ruozhi-config", "");
       if (!verify || verify.length < 10) {
-        console.error(TAG$a, "Persistence verification failed: 写入后读取为空");
+        console.error(TAG$b, "Persistence verification failed: 写入后读取为空");
       }
     } catch (e) {
-      console.error(TAG$a, "Persistence failed:", e);
+      console.error(TAG$b, "Persistence failed:", e);
     }
   }
   function getLearnedProfile() {
@@ -474,7 +478,7 @@ ${truncated.join("\n")}
     } catch {
     }
   }
-  const TAG$9 = "[ruozhi-filter/gm-fetch]";
+  const TAG$a = "[ruozhi-filter/gm-fetch]";
   class GMFetchError extends Error {
     constructor(message, opts = {}) {
       super(message);
@@ -488,7 +492,7 @@ ${truncated.join("\n")}
       return gmFetchWithXhr(url, init);
     }
     if (typeof unsafeWindow !== "undefined") {
-      log(TAG$9, "GM_xmlhttpRequest 不可用，回退 unsafeWindow.fetch");
+      log(TAG$a, "GM_xmlhttpRequest 不可用，回退 unsafeWindow.fetch");
       return unsafeWindow.fetch(url, init);
     }
     return fetch(url, init);
@@ -885,7 +889,7 @@ ${truncated.join("\n")}
       if (modalRoot === bg) modalRoot = null;
     }
   }
-  const TAG$8 = "[ruozhi-filter]";
+  const TAG$9 = "[ruozhi-filter]";
   function getPreset(config) {
     return PROVIDER_PRESETS[config.provider] ?? PROVIDER_PRESETS.custom;
   }
@@ -1037,7 +1041,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     const userMessage = buildUserMessage$1(config, replies);
     const isRefining = shouldRefineProfile();
     if (isRefining) {
-      log(TAG$8, `触发画像更新 (评论判定附带)`);
+      log(TAG$9, `触发画像更新 (评论判定附带)`);
     }
     const reqBody = buildRequestBody(
       config,
@@ -1045,13 +1049,13 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       userMessage,
       isRefining
     );
-    log(TAG$8, "请求体:", JSON.stringify(reqBody));
+    log(TAG$9, "请求体:", JSON.stringify(reqBody));
     log(
-      TAG$8,
+      TAG$9,
       "System Prompt (前500字):",
       systemPrompt.slice(0, 500) + (systemPrompt.length > 500 ? "..." : "")
     );
-    log(TAG$8, "User Message:", JSON.parse(userMessage));
+    log(TAG$9, "User Message:", JSON.parse(userMessage));
     const rpidByIndex = new Map(replies.map((r, i) => [i, r.rpid]));
     const fetchStart = Date.now();
     const fetcher = gmFetch;
@@ -1067,11 +1071,11 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         headers,
         body: JSON.stringify(reqBody)
       });
-      log(TAG$8, `API HTTP ${response.status}, ${Date.now() - fetchStart}ms`);
+      log(TAG$9, `API HTTP ${response.status}, ${Date.now() - fetchStart}ms`);
       if (!response.ok) {
         const errText = await response.text();
         console.error(
-          TAG$8,
+          TAG$9,
           `API error ${response.status}:`,
           errText.slice(0, 200)
         );
@@ -1080,10 +1084,10 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       const data = await response.json();
       const content = (_c = (_b = (_a = data.choices) == null ? void 0 : _a[0]) == null ? void 0 : _b.message) == null ? void 0 : _c.content;
       const usage = data.usage;
-      log(TAG$8, "DeepSeek 返回内容:", content);
-      log(TAG$8, "DeepSeek 用量:", usage);
+      log(TAG$9, "DeepSeek 返回内容:", content);
+      log(TAG$9, "DeepSeek 用量:", usage);
       if (!content) {
-        warn(TAG$8, " AI 返回空内容");
+        warn(TAG$9, " AI 返回空内容");
         return { verdicts: [], usage };
       }
       try {
@@ -1106,13 +1110,13 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         return { verdicts, usage };
       } catch (e) {
         console.error(
-          TAG$8,
+          TAG$9,
           `AI response parse failed: ${e.message} | content(前300): ${content.slice(0, 300)}`
         );
         return { verdicts: [], usage };
       }
     } catch (err) {
-      console.error(TAG$8, "Network request failed:", err);
+      console.error(TAG$9, "Network request failed:", err);
       if (err instanceof GMFetchError && err.isConnectRefused) {
         showConnectPrompt(err.hostname);
       }
@@ -1155,17 +1159,17 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
   async function _refineProfile(force) {
     var _a, _b, _c;
     if (!force && !shouldRefineProfile()) {
-      log(TAG$8, "refineProfile: 未达阈值，跳过");
+      log(TAG$9, "refineProfile: 未达阈值，跳过");
       return { ok: false, reason: "未达到自动更新阈值" };
     }
     const config = getConfig();
     if (!config.apiKey && getPreset(config).needsAuth) {
-      warn(TAG$8, " 画像更新跳过: 未配置API Key");
+      warn(TAG$9, " 画像更新跳过: 未配置API Key");
       return { ok: false, reason: "未配置 API Key" };
     }
     const records = config.learningCorrections;
     if (!Array.isArray(records) || records.length === 0) {
-      warn(TAG$8, " 画像更新跳过: 无学习记录");
+      warn(TAG$9, " 画像更新跳过: 无学习记录");
       return {
         ok: false,
         reason: "没有学习记录，先做几次「取消拉黑」或「手动拉黑」"
@@ -1184,17 +1188,17 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       }
     }
     if (!instruction) {
-      warn(TAG$8, " 画像更新跳过: 无更新指令");
+      warn(TAG$9, " 画像更新跳过: 无更新指令");
       return { ok: false, reason: "无法构建画像更新指令" };
     }
     log(
-      TAG$8,
+      TAG$9,
       `${force ? "强制" : "自动"}画像更新中... (指令${instruction.length}字)`
     );
     const fetcher = gmFetch;
     const reqBody = buildRefineBody(config, instruction);
     log(
-      TAG$8,
+      TAG$9,
       "画像更新 请求体 model:",
       reqBody.model,
       "max_tokens:",
@@ -1208,13 +1212,13 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         body: JSON.stringify(reqBody)
       });
       log(
-        TAG$8,
+        TAG$9,
         `画像更新 API HTTP ${response.status}, ${Date.now() - fetchStart}ms`
       );
       if (!response.ok) {
         const errText = await response.text();
         console.error(
-          TAG$8,
+          TAG$9,
           `Profile update API error ${response.status}:`,
           errText.slice(0, 300)
         );
@@ -1225,12 +1229,12 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         };
       }
       const data = await response.json();
-      log(TAG$8, "画像更新 原始响应:", JSON.stringify(data).slice(0, 500));
+      log(TAG$9, "画像更新 原始响应:", JSON.stringify(data).slice(0, 500));
       const content = (_c = (_b = (_a = data.choices) == null ? void 0 : _a[0]) == null ? void 0 : _b.message) == null ? void 0 : _c.content;
-      log(TAG$8, "画像更新 返回内容:", content);
+      log(TAG$9, "画像更新 返回内容:", content);
       if (!content) {
         warn(
-          TAG$8,
+          TAG$9,
           " 画像更新: AI 返回空内容, raw choices:",
           JSON.stringify(data.choices).slice(0, 300)
         );
@@ -1245,7 +1249,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       try {
         parsed = JSON.parse(jsonStr);
       } catch {
-        console.error(TAG$8, "画像更新: 响应不是合法 JSON", jsonStr.slice(0, 200));
+        console.error(TAG$9, "画像更新: 响应不是合法 JSON", jsonStr.slice(0, 200));
         return { ok: false, reason: "AI 返回的不是合法 JSON" };
       }
       const profileText = parsed.refinedProfile;
@@ -1253,13 +1257,13 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         applyRefinedProfile(profileText);
         return { ok: true, chars: profileText.trim().length };
       }
-      warn(TAG$8, " 画像更新: 未收到有效的 refinedProfile 字段");
+      warn(TAG$9, " 画像更新: 未收到有效的 refinedProfile 字段");
       return {
         ok: false,
         reason: "AI 响应缺少 refinedProfile 字段（或内容过短）"
       };
     } catch (err) {
-      console.error(TAG$8, "Profile update failed:", err);
+      console.error(TAG$9, "Profile update failed:", err);
       if (err instanceof GMFetchError && err.isConnectRefused) {
         showConnectPrompt(err.hostname);
         return {
@@ -1554,7 +1558,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     }
     return candidates;
   }
-  const TAG$7 = "[ruozhi-filter]";
+  const TAG$8 = "[ruozhi-filter]";
   const UNKNOWN_UNAME = "未知用户";
   const NESTED_COMMENT_TAGS = /* @__PURE__ */ new Set([
     "bili-comment-thread-renderer",
@@ -1663,7 +1667,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       if (!rpid) rpid = strHash(`${author.mid}:${message.slice(0, 200)}`);
       if (!author.resolved) {
         log(
-          TAG$7,
+          TAG$8,
           `用户名未解析（mid=${author.mid}），使用占位名；正文前 20 字：${message.slice(0, 20)}`
         );
       }
@@ -1676,7 +1680,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         nameResolved: author.resolved
       };
     } catch (e) {
-      warn(TAG$7, "extractComment 异常:", e);
+      warn(TAG$8, "extractComment 异常:", e);
       return null;
     }
   }
@@ -2045,7 +2049,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       console.error("[ruozhi-filter]", "Memory cache init failed:", err);
     }
   }
-  const TAG$6 = "[ruozhi-filter]";
+  const TAG$7 = "[ruozhi-filter]";
   async function copyToClipboard(text) {
     try {
       await navigator.clipboard.writeText(text);
@@ -2170,12 +2174,12 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       }
       if (hit) {
         if (i > 0) {
-          log(TAG$6, "action-buttons 命中于候选作用域 #" + i);
+          log(TAG$7, "action-buttons 命中于候选作用域 #" + i);
         }
         return hit;
       }
     }
-    warn(TAG$6, scopes.length + " 个候选作用域全部未命中 action-buttons");
+    warn(TAG$7, scopes.length + " 个候选作用域全部未命中 action-buttons");
     return null;
   }
   function collectRendererCandidates(el) {
@@ -2209,12 +2213,12 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     for (const c of candidates) {
       const sr = c.shadowRoot;
       if (sr && sr.querySelector("bili-comment-action-buttons-renderer")) {
-        log(TAG$6, "renderer 命中:", c.tagName.toLowerCase());
+        log(TAG$7, "renderer 命中:", c.tagName.toLowerCase());
         return c;
       }
     }
     log(
-      TAG$6,
+      TAG$7,
       "renderer 未命中，候选链:",
       candidates.map((c) => c.tagName.toLowerCase()).join(" > ")
     );
@@ -2238,11 +2242,11 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     for (const s of scopes) {
       const hit = pick(s);
       if (hit) {
-        log(TAG$6, "命中「更多」按钮");
+        log(TAG$7, "命中「更多」按钮");
         return hit;
       }
     }
-    warn(TAG$6, "action-buttons 内找不到 #more");
+    warn(TAG$7, "action-buttons 内找不到 #more");
     return null;
   }
   function isMenuVisible(menu) {
@@ -2265,7 +2269,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     if (reasonCopied) showToast("已复制 AI 判定理由，请粘贴到举报框 (Cmd+V)");
     const renderer = findCommentRenderer(commentEl);
     log(
-      TAG$6,
+      TAG$7,
       "Comment container:",
       renderer.tagName.toLowerCase(),
       "| shadowRoot:",
@@ -2280,10 +2284,10 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     try {
       const moreBtn = findMoreButton(renderer);
       if (!moreBtn) {
-        warn(TAG$6, "No 'More' button found");
+        warn(TAG$7, "No 'More' button found");
         return { opened: false, reasonCopied };
       }
-      log(TAG$6, "Clicking 'More'...");
+      log(TAG$7, "Clicking 'More'...");
       moreBtn.click();
       let menuEl = null;
       const ok = await waitFor(() => {
@@ -2293,18 +2297,18 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         return isMenuVisible(menuEl);
       }, 2500);
       if (!ok) {
-        warn(TAG$6, "Menu did not appear");
+        warn(TAG$7, "Menu did not appear");
         return { opened: false, reasonCopied };
       }
       const reportLi = findByText(menuEl ?? null, "举报");
       if (!reportLi) {
-        warn(TAG$6, "No 'Report' found in menu");
+        warn(TAG$7, "No 'Report' found in menu");
         return { opened: false, reasonCopied };
       }
-      log(TAG$6, "Clicking 'Report'...");
+      log(TAG$7, "Clicking 'Report'...");
       reportLi.click();
       waitAndFillReportForm(reason, onPopupOpened);
-      log(TAG$6, "Native report triggered");
+      log(TAG$7, "Native report triggered");
       return { opened: true, reasonCopied };
     } finally {
       renderer.style.display = prevDisplay;
@@ -2351,7 +2355,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
                 );
                 if (sp) {
                   sp.click();
-                  log(TAG$6, `Selected '${kw}' category`);
+                  log(TAG$7, `Selected '${kw}' category`);
                   matched = true;
                   break;
                 }
@@ -2378,7 +2382,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         ta.value = reason.slice(0, 200);
         ta.dispatchEvent(new Event("input", { bubbles: true }));
         ta.dispatchEvent(new Event("change", { bubbles: true }));
-        log(TAG$6, "Report reason auto-filled");
+        log(TAG$7, "Report reason auto-filled");
         return;
       }
       if (Date.now() - s < 4e3) setTimeout(f, 300);
@@ -2489,7 +2493,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       location.pathname.match(/\/video\/(BV\w+)/);
     }
   }
-  const TAG$5 = "[ruozhi-filter]";
+  const TAG$6 = "[ruozhi-filter]";
   async function filterReplies(config, replies, ctx, stats) {
     const violations = /* @__PURE__ */ new Map();
     let newBlacklistEntries = 0;
@@ -2566,7 +2570,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
               stats.severityCounts[v.severity] = (stats.severityCounts[v.severity] ?? 0) + 1;
             }
             if ((v.severity === "block" || v.severity === "high") && reply) {
-              log(TAG$5, `Auto-blocking: uid=${v.mid} ${reply.member.uname}`);
+              log(TAG$6, `Auto-blocking: uid=${v.mid} ${reply.member.uname}`);
               await addToBlacklist({
                 mid: v.mid,
                 uname: reply.member.uname,
@@ -2588,21 +2592,21 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           }
         }
       } catch (err) {
-        console.error(TAG$5, "AI judgment failed:", err);
+        console.error(TAG$6, "AI judgment failed:", err);
       }
     } else if (needAICheck.length > 0 && !config.apiKey) {
-      warn(TAG$5, "No API key configured，跳过 AI 判定");
+      warn(TAG$6, "No API key configured，跳过 AI 判定");
     }
     if (stats) stats.lastUpdate = Date.now();
     return { violations, newBlacklistEntries };
   }
-  const TAG$4 = "[ruozhi-filter]";
+  const TAG$5 = "[ruozhi-filter]";
   function fullPageDiagnostic() {
     var _a, _b;
-    log(TAG$4, "══════ 诊断 ══════");
+    log(TAG$5, "══════ 诊断 ══════");
     const bc = document.querySelector("bili-comments");
     log(
-      TAG$4,
+      TAG$5,
       `bili-comments: ${bc ? "shadowRoot=" + !!bc.shadowRoot + " children=" + bc.children.length : "not found"}`
     );
     const containerSelectors = [
@@ -2623,7 +2627,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         const id = first.id ? `#${first.id}` : "(无id)";
         const cls = first.className ? "." + first.className.split(" ").slice(0, 3).join(".") : "(无class)";
         log(
-          TAG$4,
+          TAG$5,
           `   "${sel}" → ${els.length}个 ${first.tagName.toLowerCase()}${id}${cls}`
         );
       }
@@ -2631,14 +2635,14 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     if (bc && bc.shadowRoot) {
       const sr = bc.shadowRoot;
       const allNodes = sr.querySelectorAll("*");
-      log(TAG$4, `🔬 ShadowRoot 总节点: ${allNodes.length}`);
+      log(TAG$5, `🔬 ShadowRoot 总节点: ${allNodes.length}`);
       const tagCounts = /* @__PURE__ */ new Map();
       allNodes.forEach((n) => {
         const t = n.tagName.toLowerCase();
         tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
       });
       log(
-        TAG$4,
+        TAG$5,
         `  标签分布: ${[...tagCounts.entries()].map(([k, v]) => `${k}x${v}`).join(", ")}`
       );
       const itemChecks = [
@@ -2651,16 +2655,16 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       ];
       for (const sel of itemChecks) {
         const count = sr.querySelectorAll(sel).length;
-        log(TAG$4, `  🎯 "${sel}" → ${count}个`);
+        log(TAG$5, `  🎯 "${sel}" → ${count}个`);
       }
-      log(TAG$4, "ShadowRoot 直接子元素:");
+      log(TAG$5, "ShadowRoot 直接子元素:");
       for (const child of sr.children) {
         const tag = child.tagName.toLowerCase();
         const id = child.id ? `#${child.id}` : "";
         const cls = child.className ? "." + child.className.split(" ").slice(0, 3).join(".") : "";
         const text = ((_a = child.innerText) == null ? void 0 : _a.slice(0, 60)) ?? "";
         const childCount = child.querySelectorAll("*").length;
-        log(TAG$4, `  <${tag}${id}${cls}> 子元素:${childCount} text:"${text}"`);
+        log(TAG$5, `  <${tag}${id}${cls}> 子元素:${childCount} text:"${text}"`);
         if (childCount > 0 && childCount <= 30) {
           for (const c2 of child.children) {
             const t2 = c2.tagName.toLowerCase();
@@ -2669,7 +2673,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
             const txt2 = ((_b = c2.innerText) == null ? void 0 : _b.slice(0, 50)) ?? "";
             const dataAttrs = c2 instanceof HTMLElement ? c2.getAttributeNames().filter((a) => a.startsWith("data-")).join(", ") : "";
             log(
-              TAG$4,
+              TAG$5,
               `   <${t2}${id2}${cls2}>${dataAttrs ? " [" + dataAttrs + "]" : ""} "${txt2}"`
             );
           }
@@ -2684,23 +2688,23 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       ".video-data",
       "section"
     ];
-    log(TAG$4, "📐 页面结构:");
+    log(TAG$5, "📐 页面结构:");
     for (const sel of mainSections) {
       const els = document.querySelectorAll(sel);
-      if (els.length > 0) log(TAG$4, `  ${sel}: ${els.length}个`);
+      if (els.length > 0) log(TAG$5, `  ${sel}: ${els.length}个`);
     }
-    log(TAG$4, "══════ 完成 ══════");
+    log(TAG$5, "══════ 完成 ══════");
   }
   function inspectShadowRoot() {
     const bc = document.querySelector("bili-comments");
     if (!bc || !bc.shadowRoot) {
-      log(TAG$4, "bili-comments 或其 shadowRoot 未找到");
+      log(TAG$5, "bili-comments 或其 shadowRoot 未找到");
       return;
     }
     const sr = bc.shadowRoot;
-    log(TAG$4, "══════ ShadowRoot 完整探查 ══════");
-    log(TAG$4, `总节点数: ${sr.querySelectorAll("*").length}`);
-    log(TAG$4, `直接子元素数: ${sr.children.length}`);
+    log(TAG$5, "══════ ShadowRoot 完整探查 ══════");
+    log(TAG$5, `总节点数: ${sr.querySelectorAll("*").length}`);
+    log(TAG$5, `直接子元素数: ${sr.children.length}`);
     function dump(el, depth = 0) {
       var _a, _b;
       if (depth > 4) return;
@@ -2710,11 +2714,11 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       const cls = el.className ? "." + el.className.split(" ").slice(0, 3).join(".") : "";
       const attrs = el instanceof HTMLElement ? el.getAttributeNames().filter((a) => a !== "class" && a !== "id").map((a) => `${a}="${el.getAttribute(a)}"`.slice(0, 60)).join(" ") : "";
       const text = ((_b = (_a = el.innerText) == null ? void 0 : _a.slice(0, 80)) == null ? void 0 : _b.replace(/\n/g, " ")) ?? "";
-      log(TAG$4, `${indent}<${tag}${id}${cls}> ${attrs} "${text}"`);
+      log(TAG$5, `${indent}<${tag}${id}${cls}> ${attrs} "${text}"`);
       if (el.children.length <= 4) {
         for (const c of el.children) dump(c, depth + 1);
       } else if (depth < 3) {
-        log(TAG$4, `${indent}  ... ${el.children.length}个子元素，取前4个`);
+        log(TAG$5, `${indent}  ... ${el.children.length}个子元素，取前4个`);
         for (let i = 0; i < Math.min(4, el.children.length); i++) {
           dump(el.children[i], depth + 1);
         }
@@ -2723,13 +2727,278 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     for (const child of sr.children) {
       dump(child, 0);
     }
-    log(TAG$4, "══════ 探查完成 ══════");
+    log(TAG$5, "══════ 探查完成 ══════");
+  }
+  const TAG$4 = "[ruozhi-filter/dynamic]";
+  const CHECK_LIMIT = 10;
+  const RATE_MS = 600;
+  const CACHE_KEY = "ruozhi-dynamic-cache";
+  const CACHE_TTL = 24 * 60 * 60 * 1e3;
+  const CACHE_LIMIT = 2e3;
+  let hitHandler = null;
+  function setDynamicHitHandler(h) {
+    hitHandler = h;
+  }
+  let cache = null;
+  function loadCache() {
+    if (cache) return cache;
+    const map = /* @__PURE__ */ new Map();
+    cache = map;
+    try {
+      const raw = GM_getValue(CACHE_KEY, "");
+      if (!raw) return map;
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return map;
+      for (const item of arr) {
+        if (!Array.isArray(item) || item.length !== 2) continue;
+        const mid = Number(item[0]);
+        const entry = item[1];
+        if (Number.isFinite(mid) && mid > 0 && entry && typeof entry.ts === "number") {
+          map.set(mid, entry);
+        }
+      }
+    } catch {
+    }
+    return map;
+  }
+  function persistCache() {
+    try {
+      const map = loadCache();
+      const now = Date.now();
+      for (const [mid, e] of map) {
+        if (now - e.ts > CACHE_TTL) map.delete(mid);
+      }
+      let entries = Array.from(map.entries());
+      if (entries.length > CACHE_LIMIT) {
+        entries = entries.sort((a, b) => a[1].ts - b[1].ts).slice(entries.length - CACHE_LIMIT);
+        cache = new Map(entries);
+      }
+      GM_setValue(CACHE_KEY, JSON.stringify(entries));
+    } catch {
+    }
+  }
+  function readCache(mid) {
+    const map = loadCache();
+    const entry = map.get(mid);
+    if (!entry) return null;
+    if (Date.now() - entry.ts > CACHE_TTL) {
+      map.delete(mid);
+      return null;
+    }
+    return entry;
+  }
+  function writeCache(mid, entry) {
+    loadCache().set(mid, entry);
+    persistCache();
+  }
+  const queue = [];
+  const queued = /* @__PURE__ */ new Set();
+  let pumping = false;
+  function enqueueDynamicCheck(mid) {
+    if (!mid || mid <= 0) return;
+    const cfg = getConfig();
+    if (!cfg.enableDynamicKeyword) return;
+    const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+    if (keywords.length === 0) return;
+    if (queued.has(mid)) return;
+    if (readCache(mid)) return;
+    queued.add(mid);
+    queue.push(mid);
+    void pump();
+  }
+  async function pump() {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (queue.length > 0) {
+        const mid = queue.shift();
+        queued.delete(mid);
+        try {
+          const result = await checkUserDynamics(mid, false);
+          if (result.status === "hit" && result.hit && hitHandler) {
+            await hitHandler(result.hit);
+          }
+        } catch (e) {
+          warn(TAG$4, `检查 UID ${mid} 失败:`, e);
+        }
+        await sleep(RATE_MS);
+      }
+    } finally {
+      pumping = false;
+    }
+  }
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+  async function checkUserDynamics(mid, force = false) {
+    if (!mid || mid <= 0) {
+      return { status: "failed", error: "无效的 UID", count: 0, sample: [] };
+    }
+    if (!force) {
+      const cached = readCache(mid);
+      if (cached) {
+        if (cached.status === "hit" && cached.keyword) {
+          return {
+            status: "hit",
+            hit: { mid, keyword: cached.keyword, excerpt: cached.excerpt ?? "" },
+            count: 0,
+            sample: []
+          };
+        }
+        return { status: "clean", count: 0, sample: [] };
+      }
+    }
+    let texts;
+    try {
+      texts = await fetchDynamicTexts(mid);
+    } catch (e) {
+      return {
+        status: "failed",
+        error: e instanceof Error ? e.message : String(e),
+        count: 0,
+        sample: []
+      };
+    }
+    const cfg = getConfig();
+    const keywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
+    const matched = matchKeywords(texts, keywords);
+    if (matched) {
+      writeCache(mid, {
+        ts: Date.now(),
+        status: "hit",
+        keyword: matched.keyword,
+        excerpt: matched.excerpt
+      });
+      return {
+        status: "hit",
+        hit: { mid, keyword: matched.keyword, excerpt: matched.excerpt },
+        count: texts.length,
+        sample: texts.slice(0, 3)
+      };
+    }
+    writeCache(mid, { ts: Date.now(), status: "clean" });
+    return { status: "clean", count: texts.length, sample: texts.slice(0, 3) };
+  }
+  async function checkUserDynamicsNow(mid) {
+    try {
+      return await checkUserDynamics(mid, true);
+    } catch (e) {
+      return {
+        status: "failed",
+        error: e instanceof Error ? e.message : String(e),
+        count: 0,
+        sample: []
+      };
+    }
+  }
+  async function fetchDynamicTexts(mid) {
+    var _a, _b;
+    const errors = [];
+    const referer = `https://space.bilibili.com/${mid}/dynamic`;
+    try {
+      const url = `https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/space_history?host_uid=${mid}&offset_dynamic_id=0&need_top=1`;
+      const res = await gmFetch(url, { headers: { Referer: referer } });
+      const json = await res.json();
+      if ((json == null ? void 0 : json.code) === 0 && Array.isArray((_a = json == null ? void 0 : json.data) == null ? void 0 : _a.cards)) {
+        const texts = json.data.cards.slice(0, CHECK_LIMIT).flatMap((card) => extractLegacyCard(card));
+        log(TAG$4, `老接口 OK: UID ${mid}, ${json.data.cards.length} 张卡, ${texts.length} 条文案`);
+        return texts;
+      }
+      errors.push(`old code=${(json == null ? void 0 : json.code) ?? "?"} ${(json == null ? void 0 : json.message) ?? ""}`);
+    } catch (e) {
+      errors.push(`old ${e instanceof Error ? e.message : String(e)}`);
+    }
+    try {
+      const url = `https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid=${mid}&timezone_offset=-480`;
+      const res = await gmFetch(url, { headers: { Referer: referer } });
+      const json = await res.json();
+      if ((json == null ? void 0 : json.code) === 0 && Array.isArray((_b = json == null ? void 0 : json.data) == null ? void 0 : _b.items)) {
+        const texts = json.data.items.slice(0, CHECK_LIMIT).flatMap((item) => extractPolymerItem(item));
+        log(TAG$4, `新接口 OK: UID ${mid}, ${json.data.items.length} 条动态, ${texts.length} 条文案`);
+        return texts;
+      }
+      errors.push(`new code=${(json == null ? void 0 : json.code) ?? "?"} ${(json == null ? void 0 : json.message) ?? ""}`);
+    } catch (e) {
+      errors.push(`new ${e instanceof Error ? e.message : String(e)}`);
+    }
+    throw new Error(errors.join(" | "));
+  }
+  function extractLegacyCard(card) {
+    const out = [];
+    const push = (v) => {
+      if (typeof v === "string" && v.trim()) out.push(v.trim());
+    };
+    let item = null;
+    try {
+      item = typeof (card == null ? void 0 : card.card) === "string" ? JSON.parse(card.card) : card == null ? void 0 : card.card;
+    } catch {
+      push(card == null ? void 0 : card.card);
+      return out;
+    }
+    if (!item) return out;
+    push(item.content);
+    push(item.title);
+    push(item.description);
+    push(item.summary);
+    if (item.orig) {
+      push(item.orig.content);
+      push(item.orig.title);
+      push(item.orig.description);
+    }
+    return out;
+  }
+  function extractPolymerItem(item) {
+    var _a;
+    const out = [];
+    const push = (v) => {
+      if (typeof v === "string" && v.trim()) out.push(v.trim());
+    };
+    const collect = (modules) => {
+      var _a2, _b, _c;
+      const md = modules == null ? void 0 : modules.module_dynamic;
+      if (!md) return;
+      push((_a2 = md.desc) == null ? void 0 : _a2.text);
+      push((_b = md.topic) == null ? void 0 : _b.name);
+      const major = md.major;
+      if (major == null ? void 0 : major.archive) {
+        push(major.archive.title);
+        push(major.archive.desc);
+      }
+      if (major == null ? void 0 : major.opus) {
+        push(major.opus.title);
+        push((_c = major.opus.summary) == null ? void 0 : _c.text);
+      }
+      if (major == null ? void 0 : major.article) {
+        push(major.article.title);
+        push(major.article.desc);
+      }
+    };
+    collect(item == null ? void 0 : item.modules);
+    if ((_a = item == null ? void 0 : item.orig) == null ? void 0 : _a.modules) collect(item.orig.modules);
+    return out;
+  }
+  function matchKeywords(texts, keywords) {
+    for (const text of texts) {
+      for (const raw of keywords) {
+        const kw = raw.trim();
+        if (!kw) continue;
+        const idx = text.indexOf(kw);
+        if (idx < 0) continue;
+        const start = Math.max(0, idx - 30);
+        const end = Math.min(text.length, idx + kw.length + 30);
+        const excerpt = text.slice(start, end).replace(/\s+/g, " ").trim();
+        return { keyword: kw, excerpt };
+      }
+    }
+    return null;
   }
   const TAG$3 = "[ruozhi-filter]";
   let pendingBatch = [];
   let batchTimer = null;
   const scannedRpids = /* @__PURE__ */ new Set();
   let isFlushing = false;
+  const dynamicHitMids = /* @__PURE__ */ new Map();
+  const commentMetaByMid = /* @__PURE__ */ new Map();
   function isAtOnlyComment(message) {
     const stripped = message.replace(
       /@[\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af\w\-]+/g,
@@ -2797,6 +3066,31 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           ruozhiStats.severityCounts[blRecord.severity] = (ruozhiStats.severityCounts[blRecord.severity] ?? 0) + 1;
           return;
         }
+      }
+      if (config.enableDynamicKeyword && info.mid > 0) {
+        commentMetaByMid.set(info.mid, {
+          uname: info.uname,
+          message: info.message
+        });
+        const dynHit = dynamicHitMids.get(info.mid);
+        if (dynHit) {
+          scannedRpids.add(info.rpid);
+          found++;
+          const reason = `[动态] 命中「${dynHit.keyword}」`;
+          if (config.foldMode === "none")
+            hideEl(info.el, {
+              mid: info.mid,
+              severity: "high",
+              uname: info.uname
+            });
+          else
+            foldEl(info.el, info, { reason, severity: "high" }, config.foldMode);
+          ruozhiStats.totalFiltered++;
+          ruozhiStats.totalScanned++;
+          ruozhiStats.severityCounts["high"] = (ruozhiStats.severityCounts["high"] ?? 0) + 1;
+          return;
+        }
+        enqueueDynamicCheck(info.mid);
       }
       if (config.enableAI) {
         const hash = commentHash(info.message, info.mid);
@@ -2986,6 +3280,53 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       console.table(rows);
       return rows;
     };
+    uw.__ruozhi_dynamic = async (mid) => {
+      var _a, _b;
+      const res = await checkUserDynamicsNow(mid);
+      console.table({
+        status: res.status,
+        error: res.error ?? "",
+        count: res.count,
+        keyword: ((_a = res.hit) == null ? void 0 : _a.keyword) ?? "",
+        excerpt: ((_b = res.hit) == null ? void 0 : _b.excerpt) ?? ""
+      });
+      if (res.sample.length) console.log("动态文案样本:", res.sample);
+      return res;
+    };
+    setDynamicHitHandler(async (hit) => {
+      dynamicHitMids.set(hit.mid, {
+        keyword: hit.keyword,
+        excerpt: hit.excerpt
+      });
+      const config = getConfig();
+      const action = config.dynamicHitAction ?? "fold";
+      if (action !== "fold") {
+        const meta = commentMetaByMid.get(hit.mid);
+        if (meta && !isBlacklistedSync(hit.mid, meta.uname)) {
+          await addToBlacklist({
+            mid: hit.mid,
+            uname: meta.uname,
+            rpid: 0,
+            message: hit.excerpt,
+            reason: `[动态关键词] 命中「${hit.keyword}」`,
+            videoTitle: currentContext.videoTitle,
+            videoUrl: window.location.href,
+            timestamp: Date.now(),
+            severity: "block",
+            source: "dynamic"
+          });
+          if (action === "blacklist_sync") {
+            syncBlockToBilibili(hit.mid).catch(() => {
+            });
+          }
+        }
+      }
+      log(
+        TAG$3,
+        `动态命中: UID ${hit.mid} 关键词「${hit.keyword}」行动=${action}`
+      );
+      scanPage();
+    });
   }
   const FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', Helvetica, Arial, sans-serif";
   const THEMES = {
@@ -3574,6 +3915,31 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       </div>
     </div>
 
+    <!-- 动态关键词检测 -->
+    <div style="${cardStyle}">
+      <div style="${secLabel}">动态关键词检测 [测试版]</div>
+      <div style="font-size:12px;color:${COLOR.muted};margin-bottom:10px">检查评论作者的空间动态（最近 10 条），命中关键词则处理该作者。默认关闭，开启后会额外请求 B 站接口。</div>
+      <div style="margin-bottom:8px">
+        <label style="${chkRow}">
+          <input id="ruozhi-dyn-enable" type="checkbox" ${cb(config.enableDynamicKeyword)} style="accent-color:${COLOR.accent}">
+          启用动态关键词检测
+        </label>
+      </div>
+      <div style="margin-bottom:8px">
+        <div style="font-size:12px;color:${COLOR.secondary};margin-bottom:4px">关键词（一行一个，纯文本子串匹配）</div>
+        <textarea id="ruozhi-dyn-keywords" rows="4" style="width:100%;padding:8px;border:1px solid ${COLOR.border};border-radius:4px;font-size:12px;color:${COLOR.text};background:${COLOR.surface};resize:vertical;box-sizing:border-box;line-height:1.6;font-family:${FONT};outline:none;color-scheme:${COLOR === THEMES.dark ? "dark" : "light"}">${esc((config.dynamicKeywords ?? []).join("\n"))}</textarea>
+      </div>
+      <div>
+        <div style="font-size:12px;color:${COLOR.secondary};margin-bottom:4px">命中后动作</div>
+        <select id="ruozhi-dyn-action" style="${is}">
+          <option value="fold" ${sel(config.dynamicHitAction, "fold")} style="${opt}">只折叠并标记（不写黑名单）</option>
+          <option value="blacklist" ${sel(config.dynamicHitAction, "blacklist")} style="${opt}">加入本地黑名单</option>
+          <option value="blacklist_sync" ${sel(config.dynamicHitAction, "blacklist_sync")} style="${opt}">加入本地黑名单并同步 B 站</option>
+        </select>
+      </div>
+      <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者，串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code></div>
+    </div>
+
         <!-- B站黑名单同步 -->
     <div style="${cardStyle}">
       <div style="${secLabel}">B站黑名单同步</div>
@@ -3759,7 +4125,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       });
     });
     (_b = root.querySelector("#ruozhi-save")) == null ? void 0 : _b.addEventListener("click", () => {
-      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _A;
+      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _A, _B, _C, _D;
       let storedConfig = {};
       try {
         storedConfig = JSON.parse(GM_getValue("ruozhi-config", "{}"));
@@ -3808,7 +4174,10 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         syncBlockSeverities: Array.from(
           root.querySelectorAll(".ruozhi-sync-sev:checked")
         ).map((el) => el.value),
-        syncUnblock: ((_A = root.querySelector("#ruozhi-sync-unblock")) == null ? void 0 : _A.checked) ?? false
+        syncUnblock: ((_A = root.querySelector("#ruozhi-sync-unblock")) == null ? void 0 : _A.checked) ?? false,
+        enableDynamicKeyword: ((_B = root.querySelector("#ruozhi-dyn-enable")) == null ? void 0 : _B.checked) ?? false,
+        dynamicKeywords: (((_C = root.querySelector("#ruozhi-dyn-keywords")) == null ? void 0 : _C.value) ?? "").split("\n").map((s) => s.trim()).filter(Boolean),
+        dynamicHitAction: ((_D = root.querySelector("#ruozhi-dyn-action")) == null ? void 0 : _D.value) ?? "fold"
       };
       saveConfig(newConfig);
       onConfigChange(newConfig);
@@ -4136,8 +4505,8 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     const fragment = chunk.map((r) => {
       const date = new Date(r.timestamp).toLocaleString("zh-CN");
       const mid = r.mid;
-      const srcLabel = r.source === "manual" ? "手动" : "AI";
-      const srcColor = r.source === "manual" ? COLOR.red : COLOR.blue;
+      const srcLabel = r.source === "manual" ? "手动" : r.source === "dynamic" ? "动态" : "AI";
+      const srcColor = r.source === "manual" ? COLOR.red : r.source === "dynamic" ? COLOR.amber : COLOR.blue;
       return `
       <div style="padding:9px 0;border-bottom:1px solid ${COLOR.border};font-size:12px;font-family:${FONT}">
         <div style="display:flex;justify-content:space-between;align-items:center">

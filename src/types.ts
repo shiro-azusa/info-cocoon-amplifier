@@ -209,6 +209,12 @@ export interface FilterConfig {
     syncBlockMode: "off" | "manual" | "auto" | "strict";
     syncBlockSeverities: AIVerdict["severity"][];
     syncUnblock: boolean;
+    /** [测试版] 是否检查评论作者的空间动态 */
+    enableDynamicKeyword: boolean;
+    /** 动态关键词（一行一个，纯文本子串匹配） */
+    dynamicKeywords: string[];
+    /** 动态命中后的动作 */
+    dynamicHitAction: "fold" | "blacklist" | "blacklist_sync";
 }
 
 /** AI判定结果: 单条评论的违规判定 */
@@ -255,8 +261,8 @@ export interface BlacklistRecord {
     videoUrl: string;
     timestamp: number;
     severity: AIVerdict["severity"];
-    /** 来源: auto=AI自动, manual=用户手动 */
-    source: "auto" | "manual";
+    /** 来源: auto=AI自动, manual=用户手动, dynamic=动态关键词命中 */
+    source: "auto" | "manual" | "dynamic";
 }
 
 /** 评论缓存条目 (LRU) */
@@ -353,4 +359,7 @@ export const DEFAULT_CONFIG: FilterConfig = {
     syncBlockMode: "off",
     syncBlockSeverities: ["high", "block"],
     syncUnblock: false,
+    enableDynamicKeyword: false,
+    dynamicKeywords: [],
+    dynamicHitAction: "fold",
 };

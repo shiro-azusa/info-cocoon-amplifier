@@ -765,6 +765,31 @@ function buildPanelHTML(config: FilterConfig): string {
       </div>
     </div>
 
+    <!-- 动态关键词检测 -->
+    <div style="${cardStyle}">
+      <div style="${secLabel}">动态关键词检测 [测试版]</div>
+      <div style="font-size:12px;color:${COLOR.muted};margin-bottom:10px">检查评论作者的空间动态（最近 10 条），命中关键词则处理该作者。默认关闭，开启后会额外请求 B 站接口。</div>
+      <div style="margin-bottom:8px">
+        <label style="${chkRow}">
+          <input id="ruozhi-dyn-enable" type="checkbox" ${cb(config.enableDynamicKeyword)} style="accent-color:${COLOR.accent}">
+          启用动态关键词检测
+        </label>
+      </div>
+      <div style="margin-bottom:8px">
+        <div style="font-size:12px;color:${COLOR.secondary};margin-bottom:4px">关键词（一行一个，纯文本子串匹配）</div>
+        <textarea id="ruozhi-dyn-keywords" rows="4" style="width:100%;padding:8px;border:1px solid ${COLOR.border};border-radius:4px;font-size:12px;color:${COLOR.text};background:${COLOR.surface};resize:vertical;box-sizing:border-box;line-height:1.6;font-family:${FONT};outline:none;color-scheme:${COLOR === THEMES.dark ? "dark" : "light"}">${esc((config.dynamicKeywords ?? []).join("\n"))}</textarea>
+      </div>
+      <div>
+        <div style="font-size:12px;color:${COLOR.secondary};margin-bottom:4px">命中后动作</div>
+        <select id="ruozhi-dyn-action" style="${is}">
+          <option value="fold" ${sel(config.dynamicHitAction, "fold")} style="${opt}">只折叠并标记（不写黑名单）</option>
+          <option value="blacklist" ${sel(config.dynamicHitAction, "blacklist")} style="${opt}">加入本地黑名单</option>
+          <option value="blacklist_sync" ${sel(config.dynamicHitAction, "blacklist_sync")} style="${opt}">加入本地黑名单并同步 B 站</option>
+        </select>
+      </div>
+      <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者，串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code></div>
+    </div>
+
         <!-- B站黑名单同步 -->
     <div style="${cardStyle}">
       <div style="${secLabel}">B站黑名单同步</div>
@@ -1075,6 +1100,18 @@ function bindPanelEvents(
         syncUnblock:
             (root.querySelector("#ruozhi-sync-unblock") as HTMLInputElement)
                 ?.checked ?? false,
+        enableDynamicKeyword:
+            (root.querySelector("#ruozhi-dyn-enable") as HTMLInputElement)
+                ?.checked ?? false,
+        dynamicKeywords:
+            ((root.querySelector("#ruozhi-dyn-keywords") as HTMLTextAreaElement)
+                ?.value ?? "")
+                .split("\n")
+                .map((s) => s.trim())
+                .filter(Boolean),
+        dynamicHitAction:
+            ((root.querySelector("#ruozhi-dyn-action") as HTMLSelectElement)
+                ?.value as FilterConfig["dynamicHitAction"]) ?? "fold",
       };
       saveConfig(newConfig);
       onConfigChange(newConfig);
@@ -1498,8 +1535,14 @@ async function loadBlacklistChunk(
     .map((r) => {
       const date = new Date(r.timestamp).toLocaleString("zh-CN");
       const mid = r.mid;
-      const srcLabel = r.source === "manual" ? "手动" : "AI";
-      const srcColor = r.source === "manual" ? COLOR.red : COLOR.blue;
+      const srcLabel =
+        r.source === "manual" ? "手动" : r.source === "dynamic" ? "动态" : "AI";
+      const srcColor =
+        r.source === "manual"
+          ? COLOR.red
+          : r.source === "dynamic"
+            ? COLOR.amber
+            : COLOR.blue;
       return `
       <div style="padding:9px 0;border-bottom:1px solid ${COLOR.border};font-size:12px;font-family:${FONT}">
         <div style="display:flex;justify-content:space-between;align-items:center">
@@ -1794,8 +1837,14 @@ export async function buildBlacklistPanelHTML(): Promise<string> {
     .map((r) => {
       const date = new Date(r.timestamp).toLocaleString("zh-CN");
       const mid = r.mid;
-      const srcLabel = r.source === "manual" ? "手动" : "AI";
-      const srcColor = r.source === "manual" ? COLOR.red : COLOR.blue;
+      const srcLabel =
+        r.source === "manual" ? "手动" : r.source === "dynamic" ? "动态" : "AI";
+      const srcColor =
+        r.source === "manual"
+          ? COLOR.red
+          : r.source === "dynamic"
+            ? COLOR.amber
+            : COLOR.blue;
       return `
       <div style="padding:10px 12px;border-bottom:1px solid ${COLOR.border};font-size:13px;font-family:${FONT}">
         <div style="display:flex;justify-content:space-between;align-items:center">

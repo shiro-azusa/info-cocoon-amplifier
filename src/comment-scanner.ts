@@ -14,6 +14,12 @@ import { ruozhiStats, saveStats, notifyStatsUpdate, resetStats } from "./stats";
 import { filterReplies } from "./filter";
 import { fullPageDiagnostic, inspectShadowRoot } from "./diagnostics";
 import { isBlacklistedSync, getCacheSync, commentHash } from "./db";
+import { addToBlacklist, syncBlockToBilibili } from "./db";
+import {
+  enqueueDynamicCheck,
+  setDynamicHitHandler,
+  checkUserDynamicsNow,
+} from "./dynamic-check";
 
 const TAG = "[ruozhi-filter]";
 
@@ -23,6 +29,14 @@ let pendingBatch: PendingComment[] = [];
 let batchTimer: ReturnType<typeof setTimeout> | null = null;
 const scannedRpids = new Set<number>();
 let isFlushing = false;
+
+// ── 动态关键词检测状态 ──
+
+/** 已判定「动态命中关键词」的作者：mid → 命中信息（内存集合，扫描时同步判定） */
+const dynamicHitMids = new Map<number, { keyword: string; excerpt: string }>();
+
+/** 当前页面上见过的评论作者信息，供命中回调写黑名单时使用 */
+const commentMetaByMid = new Map<number, { uname: string; message: string }>();
 
 // ── 本地预过滤：跳过明显无需 AI 判断的低价值评论 ──
 
@@ -131,6 +145,38 @@ function scanPage(): void {
           (ruozhiStats.severityCounts[blRecord.severity] ?? 0) + 1;
         return;
       }
+    }
+
+    // ★ 动态关键词检测（测试版）
+    //   - 命中集合在内存里，判定是同步的，不会拖慢扫描
+    //   - 没查过的作者丢进队列，由 dynamic-check 串行限速请求
+    if (config.enableDynamicKeyword && info.mid > 0) {
+      commentMetaByMid.set(info.mid, {
+        uname: info.uname,
+        message: info.message,
+      });
+
+      const dynHit = dynamicHitMids.get(info.mid);
+      if (dynHit) {
+        scannedRpids.add(info.rpid);
+        found++;
+        const reason = `[动态] 命中「${dynHit.keyword}」`;
+        if (config.foldMode === "none")
+          hideEl(info.el, {
+            mid: info.mid,
+            severity: "high",
+            uname: info.uname,
+          });
+        else
+          foldEl(info.el, info, { reason, severity: "high" }, config.foldMode);
+        ruozhiStats.totalFiltered++;
+        ruozhiStats.totalScanned++;
+        ruozhiStats.severityCounts["high"] =
+          (ruozhiStats.severityCounts["high"] ?? 0) + 1;
+        return;
+      }
+
+      enqueueDynamicCheck(info.mid);
     }
 
     // ★ 快速路径：同步查内存缓存，命中即刻折叠，不等 batch
@@ -380,4 +426,57 @@ export function startDOMScanner(): void {
     console.table(rows);
     return rows;
   };
+  // 动态检测：手动查一个 UID（绕过缓存），用于验证接口是否可用
+  uw.__ruozhi_dynamic = async (mid: number) => {
+    const res = await checkUserDynamicsNow(mid);
+    console.table({
+      status: res.status,
+      error: res.error ?? "",
+      count: res.count,
+      keyword: res.hit?.keyword ?? "",
+      excerpt: res.hit?.excerpt ?? "",
+    });
+    if (res.sample.length) console.log("动态文案样本:", res.sample);
+    return res;
+  };
+
+  // 动态命中回调：登记到内存集合，然后立刻重扫（折叠当前页上该作者的评论）
+  setDynamicHitHandler(async (hit) => {
+    dynamicHitMids.set(hit.mid, {
+      keyword: hit.keyword,
+      excerpt: hit.excerpt,
+    });
+
+    const config = getConfig();
+    const action = config.dynamicHitAction ?? "fold";
+
+    if (action !== "fold") {
+      const meta = commentMetaByMid.get(hit.mid);
+      if (meta && !isBlacklistedSync(hit.mid, meta.uname)) {
+        await addToBlacklist({
+          mid: hit.mid,
+          uname: meta.uname,
+          rpid: 0,
+          message: hit.excerpt,
+          reason: `[动态关键词] 命中「${hit.keyword}」`,
+          videoTitle: currentContext.videoTitle,
+          videoUrl: window.location.href,
+          timestamp: Date.now(),
+          severity: "block",
+          source: "dynamic",
+        });
+        if (action === "blacklist_sync") {
+          syncBlockToBilibili(hit.mid).catch(() => {
+            /* 失败已在内部记录 */
+          });
+        }
+      }
+    }
+
+    log(
+      TAG,
+      `动态命中: UID ${hit.mid} 关键词「${hit.keyword}」行动=${action}`,
+    );
+    scanPage();
+  });
 }
