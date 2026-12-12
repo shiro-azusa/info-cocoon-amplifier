@@ -42,10 +42,20 @@ const CACHE_KEY = "ruozhi-dynamic-cache";
 const CACHE_TTL = 24 * 60 * 60 * 1000;
 const CACHE_LIMIT = 2000;
 
+/** 命中来源 */
+export type AuthorHitKind =
+  | "keyword"
+  | "blocked_by_user"
+  | "comment_restriction";
+
 export interface DynamicHit {
   mid: number;
-  keyword: string;
-  /** 命中的动态原文片段（用作黑名单理由） */
+  kind: AuthorHitKind;
+  /** kind=keyword 时是命中的词，其它为空 */
+  keyword?: string;
+  /** 可直接用于折叠条 / 黑名单理由的说明 */
+  label: string;
+  /** 命中内容片段 */
   excerpt: string;
 }
 
@@ -74,7 +84,8 @@ export function setDynamicHitHandler(h: HitHandler): void {
 interface CacheEntry {
   ts: number;
   status: "hit" | "clean";
-  keyword?: string;
+  kind?: AuthorHitKind;
+  label?: string;
   excerpt?: string;
 }
 
@@ -202,8 +213,10 @@ export function enqueueDynamicCheck(mid: number): void {
   const hasText = cfg.enableDynamicKeyword && textKeywords.length > 0;
   const hasComment =
     cfg.dynamicCheckComments && effCommentKeywords.length > 0;
-  // ★ 解耦：正文与评论区各自独立，任一个启用就排队检查
-  if (!hasText && !hasComment) return;
+  // ★ 解耦：正文、评论区、被拉黑、评论权限各自独立，任一启用就排队
+  const hasBlocked = cfg.checkBlockedByUser === true;
+  const hasRestriction = cfg.checkCommentRestriction === true;
+  if (!hasText && !hasComment && !hasBlocked && !hasRestriction) return;
 
   if (queued.has(mid)) return;
   // 已经查过（命中或干净）就不必再排队
@@ -263,11 +276,17 @@ export async function checkUserDynamics(
     const cached = readCache(mid);
     if (cached) {
       stats.checked++;
-      if (cached.status === "hit" && cached.keyword) {
+      if (cached.status === "hit") {
         stats.hits++;
         return {
           status: "hit",
-          hit: { mid, keyword: cached.keyword, excerpt: cached.excerpt ?? "" },
+          hit: {
+            mid,
+            kind: cached.kind ?? "keyword",
+            keyword: cached.kind === "keyword" ? cached.label : undefined,
+            label: cached.label ?? "命中关键词",
+            excerpt: cached.excerpt ?? "",
+          },
           count: 0,
           sample: [],
         };
@@ -284,32 +303,45 @@ export async function checkUserDynamics(
   const effCommentKeywords =
     commentKeywords.length > 0 ? commentKeywords : textKeywords;
 
-  let items: DynamicItem[];
-  try {
-    // 检查评论区时优先用新接口：它带 basic.comment_type / comment_id_str，
-    // 能给出更可靠的评论区路由；正文匹配仍走老接口优先。
-    items = await fetchDynamics(mid, cfg.dynamicCheckComments === true);
-  } catch (e) {
-    stats.failed++;
-    return {
-      status: "failed",
-      error: e instanceof Error ? e.message : String(e),
-      count: 0,
-      sample: [],
-    };
+  // 只有真需要动态列表时才拉：纯「被拉黑」检查不需要动态
+  const needItems =
+    (cfg.enableDynamicKeyword && textKeywords.length > 0) ||
+    (cfg.dynamicCheckComments && effCommentKeywords.length > 0) ||
+    cfg.checkCommentRestriction;
+
+  let items: DynamicItem[] = [];
+  let fetchError: string | null = null;
+  if (needItems) {
+    try {
+      // 检查评论区时优先用新接口：它带 basic.comment_type / comment_id_str，
+      // 能给出更可靠的评论区路由；正文匹配仍走老接口优先。
+      items = await fetchDynamics(mid, cfg.dynamicCheckComments === true);
+    } catch (e) {
+      fetchError = e instanceof Error ? e.message : String(e);
+    }
   }
 
   stats.checked++;
 
-  // ① 动态正文（仅当启用正文检测）
   const allTexts = items.flatMap((it) => it.texts);
-  let matched =
-    cfg.enableDynamicKeyword && textKeywords.length > 0
-      ? matchKeywords(allTexts, textKeywords)
-      : null;
+  let hit: DynamicHit | null = null;
 
-  // ② 动态评论区（独立开关；正文未命中才继续，省请求）
-  if (!matched && cfg.dynamicCheckComments && effCommentKeywords.length > 0) {
+  // ① 动态正文关键词
+  if (cfg.enableDynamicKeyword && textKeywords.length > 0) {
+    const m = matchKeywords(allTexts, textKeywords);
+    if (m) {
+      hit = {
+        mid,
+        kind: "keyword",
+        keyword: m.keyword,
+        label: `命中「${m.keyword}」`,
+        excerpt: m.excerpt,
+      };
+    }
+  }
+
+  // ② 动态评论区关键词（独立开关；正文未命中才继续，省请求）
+  if (!hit && cfg.dynamicCheckComments && effCommentKeywords.length > 0) {
     for (const item of items.slice(0, COMMENT_DYNAMIC_LIMIT)) {
       let commentTexts: string[];
       try {
@@ -319,33 +351,125 @@ export async function checkUserDynamics(
         continue;
       }
       if (commentTexts.length === 0) continue;
-      const hit = matchKeywords(commentTexts, effCommentKeywords);
-      if (hit) {
-        matched = { keyword: hit.keyword, excerpt: `[评论] ${hit.excerpt}` };
+      const m = matchKeywords(commentTexts, effCommentKeywords);
+      if (m) {
+        hit = {
+          mid,
+          kind: "keyword",
+          keyword: m.keyword,
+          label: `评论区命中「${m.keyword}」`,
+          excerpt: m.excerpt,
+        };
         break;
       }
       await sleep(400);
     }
   }
 
-  if (matched) {
+  // ③ 对方是否拉黑了你（1 次请求，不依赖动态列表）
+  if (!hit && cfg.checkBlockedByUser) {
+    try {
+      if (await isBlockedByUser(mid)) {
+        hit = {
+          mid,
+          kind: "blocked_by_user",
+          label: "对方已拉黑你",
+          excerpt: "be_relation.attribute=128",
+        };
+      }
+    } catch (e) {
+      warn(TAG, `关系检查失败 UID ${mid}:`, e);
+    }
+  }
+
+  // ④ 对方是否限制/关闭了评论区（取最近一条动态的 reply config）
+  if (!hit && cfg.checkCommentRestriction && items.length > 0) {
+    try {
+      if (await isCommentRestricted(items[0])) {
+        hit = {
+          mid,
+          kind: "comment_restriction",
+          label: "对方限制了评论区",
+          excerpt: `动态 ${items[0].dynamicId} config.read_only=true`,
+        };
+      }
+    } catch (e) {
+      warn(TAG, `评论权限检查失败 UID ${mid}:`, e);
+    }
+  }
+
+  if (hit) {
     stats.hits++;
     writeCache(mid, {
       ts: Date.now(),
       status: "hit",
-      keyword: matched.keyword,
-      excerpt: matched.excerpt,
+      kind: hit.kind,
+      label: hit.label,
+      excerpt: hit.excerpt,
     });
-    return {
-      status: "hit",
-      hit: { mid, keyword: matched.keyword, excerpt: matched.excerpt },
-      count: allTexts.length,
-      sample: allTexts.slice(0, 3),
-    };
+    return { status: "hit", hit, count: allTexts.length, sample: allTexts.slice(0, 3) };
+  }
+
+  // 动态列表拉取失败且没有其它检测可用 → 算失败，不写缓存（下次重试）
+  if (fetchError && items.length === 0) {
+    stats.failed++;
+    return { status: "failed", error: fetchError, count: 0, sample: [] };
   }
 
   writeCache(mid, { ts: Date.now(), status: "clean" });
   return { status: "clean", count: allTexts.length, sample: allTexts.slice(0, 3) };
+}
+
+/**
+ * 对方是否拉黑了你。
+ * ★ x/space/acc/relation 返回 relation（自己→对方）与 be_relation（对方→自己），
+ *   be_relation.attribute 的 128 位 = 对方拉黑了你。
+ */
+async function isBlockedByUser(mid: number): Promise<boolean> {
+  const url = `https://api.bilibili.com/x/space/acc/relation?mid=${mid}`;
+  const res = await gmFetch(url, {
+    headers: { Referer: `https://space.bilibili.com/${mid}` },
+  });
+  const json: any = await res.json();
+  if (json?.code !== 0) return false;
+  const attr = json?.data?.be_relation?.attribute;
+  return typeof attr === "number" && (attr & 128) !== 0;
+}
+
+/**
+ * 对方是否限制/关闭了评论区。
+ * 读 x/v2/reply 的 data.config.read_only：true = 只读（关闭评论或仅特定人能评论）。
+ */
+async function isCommentRestricted(item: DynamicItem): Promise<boolean> {
+  const attempts: Array<{ type: string; oid: string }> = [];
+  if (item.commentType && item.commentOid) {
+    attempts.push({ type: item.commentType, oid: item.commentOid });
+  }
+  if (item.dynamicId) {
+    attempts.push({ type: "11", oid: item.dynamicId });
+    attempts.push({ type: "17", oid: item.dynamicId });
+  }
+
+  const tried = new Set<string>();
+  for (const { type, oid } of attempts) {
+    const key = `${type}:${oid}`;
+    if (tried.has(key) || !oid) continue;
+    tried.add(key);
+    const url =
+      `https://api.bilibili.com/x/v2/reply?type=${type}&oid=${oid}&pn=1&ps=1`;
+    try {
+      const res = await gmFetch(url, {
+        headers: { Referer: "https://t.bilibili.com/" },
+      });
+      const json: any = await res.json();
+      if (json?.code === 0 && json?.data?.config) {
+        return json.data.config.read_only === true;
+      }
+    } catch {
+      // 换下一个组合
+    }
+  }
+  return false;
 }
 
 /** 调试入口：强制查一次，不走缓存 */
@@ -387,9 +511,9 @@ export async function probeDynamicRouting(mid: number): Promise<void> {
 // ── 新检测探针（字段尚未确定，先摸清接口） ──
 
 /**
- * 调试入口：探测「是否被对方拉黑」的关系字段。
- * 依次打印 x/relation、x/relation/stat、x/space/acc/info 的原始响应，
- * 从里面对照「已拉黑」的 attribute/字段。
+ * 调试入口：探测「是否被对方拉黑」。
+ * ★ x/space/acc/relation 返回 relation（自己→对方）与 be_relation（对方→自己），
+ *   be_relation.attribute 的 128 位 = 对方拉黑了你。
  */
 export async function probeRelation(mid: number): Promise<void> {
   console.group(`[ruozhi-filter] UID ${mid} 关系探测`);
@@ -406,16 +530,12 @@ export async function probeRelation(mid: number): Promise<void> {
   };
 
   await dump(
-    "x/relation",
-    `https://api.bilibili.com/x/relation?fid=${mid}`,
+    "x/space/acc/relation",
+    `https://api.bilibili.com/x/space/acc/relation?mid=${mid}`,
   );
   await dump(
     "x/relation/stat",
     `https://api.bilibili.com/x/relation/stat?vmid=${mid}`,
-  );
-  await dump(
-    "x/space/acc/info",
-    `https://api.bilibili.com/x/space/acc/info?mid=${mid}`,
   );
   console.groupEnd();
 }

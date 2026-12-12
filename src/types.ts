@@ -219,6 +219,14 @@ export interface FilterConfig {
     dynamicCheckComments: boolean;
     /** [测试版] 评论区专用关键词（为空时回退到 dynamicKeywords） */
     dynamicCommentKeywords: string[];
+    /** [测试版] 检测「对方拉黑了你」 */
+    checkBlockedByUser: boolean;
+    /** [测试版] 检测「对方限制/关闭了评论区」 */
+    checkCommentRestriction: boolean;
+    /** 被对方拉黑时的动作 */
+    blockedByUserAction: "fold" | "blacklist" | "blacklist_sync";
+    /** 对方限制评论时的动作 */
+    commentRestrictionAction: "fold" | "blacklist" | "blacklist_sync";
 }
 
 /** AI判定结果: 单条评论的违规判定 */
@@ -368,4 +376,8 @@ export const DEFAULT_CONFIG: FilterConfig = {
     dynamicHitAction: "fold",
     dynamicCheckComments: false,
     dynamicCommentKeywords: [],
+    checkBlockedByUser: false,
+    checkCommentRestriction: false,
+    blockedByUserAction: "fold",
+    commentRestrictionAction: "fold",
 };

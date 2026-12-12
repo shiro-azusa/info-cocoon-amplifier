@@ -35,8 +35,8 @@ let isFlushing = false;
 
 // ── 动态关键词检测状态 ──
 
-/** 已判定「动态命中关键词」的作者：mid → 命中信息（内存集合，扫描时同步判定） */
-const dynamicHitMids = new Map<number, { keyword: string; excerpt: string }>();
+/** 已判定命中作者检测的作者：mid → 命中说明（内存集合，扫描时同步判定） */
+const dynamicHitMids = new Map<number, { label: string }>();
 
 /** 当前页面上见过的评论作者信息，供命中回调写黑名单时使用 */
 const commentMetaByMid = new Map<number, { uname: string; message: string }>();
@@ -163,7 +163,7 @@ function scanPage(): void {
       if (dynHit) {
         scannedRpids.add(info.rpid);
         found++;
-        const reason = `[动态] 命中「${dynHit.keyword}」`;
+        const reason = `[动态检测] ${dynHit.label}`;
         if (config.foldMode === "none")
           hideEl(info.el, {
             mid: info.mid,
@@ -436,7 +436,8 @@ export function startDOMScanner(): void {
       status: res.status,
       error: res.error ?? "",
       count: res.count,
-      keyword: res.hit?.keyword ?? "",
+      kind: res.hit?.kind ?? "",
+      label: res.hit?.label ?? "",
       excerpt: res.hit?.excerpt ?? "",
     });
     if (res.sample.length) console.log("动态文案样本:", res.sample);
@@ -449,15 +450,18 @@ export function startDOMScanner(): void {
   // 评论权限探测：确认「仅关注7天可评论 / 关闭评论」的字段
   uw.__ruozhi_comment_perm_probe = (mid: number) => probeCommentPermission(mid);
 
-  // 动态命中回调：登记到内存集合，然后立刻重扫（折叠当前页上该作者的评论）
+  // 命中回调：登记到内存集合，然后立刻重扫（折叠当前页上该作者的评论）
   setDynamicHitHandler(async (hit) => {
-    dynamicHitMids.set(hit.mid, {
-      keyword: hit.keyword,
-      excerpt: hit.excerpt,
-    });
+    dynamicHitMids.set(hit.mid, { label: hit.label });
 
     const config = getConfig();
-    const action = config.dynamicHitAction ?? "fold";
+    // 不同来源各自的动作
+    const action =
+      hit.kind === "keyword"
+        ? (config.dynamicHitAction ?? "fold")
+        : hit.kind === "blocked_by_user"
+          ? (config.blockedByUserAction ?? "fold")
+          : (config.commentRestrictionAction ?? "fold");
 
     if (action !== "fold") {
       const meta = commentMetaByMid.get(hit.mid);
@@ -467,7 +471,7 @@ export function startDOMScanner(): void {
           uname: meta.uname,
           rpid: 0,
           message: hit.excerpt,
-          reason: `[动态关键词] 命中「${hit.keyword}」`,
+          reason: `[动态检测] ${hit.label}`,
           videoTitle: currentContext.videoTitle,
           videoUrl: window.location.href,
           timestamp: Date.now(),
@@ -484,7 +488,7 @@ export function startDOMScanner(): void {
 
     log(
       TAG,
-      `动态命中: UID ${hit.mid} 关键词「${hit.keyword}」行动=${action}`,
+      `作者检测命中: UID ${hit.mid} ${hit.label} 行动=${action}`,
     );
     scanPage();
   });

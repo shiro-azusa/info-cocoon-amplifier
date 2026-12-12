@@ -802,6 +802,39 @@ function buildPanelHTML(config: FilterConfig): string {
       <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者（开启评论区检查后降为 3 个），串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code>，探测评论区路由执行 <code>__ruozhi_dynamic_probe(UID)</code></div>
     </div>
 
+    <!-- 作者状态检测 -->
+    <div style="${cardStyle}">
+      <div style="${secLabel}">作者状态检测 [测试版]</div>
+      <div style="font-size:12px;color:${COLOR.muted};margin-bottom:10px">检查评论作者是否拉黑了你、或其动态评论区被限制。默认关闭。</div>
+      <div style="margin-bottom:10px">
+        <label style="${chkRow}">
+          <input id="ruozhi-check-blocked" type="checkbox" ${cb(config.checkBlockedByUser)} style="accent-color:${COLOR.accent}">
+          检测「对方拉黑了你」
+        </label>
+        <div style="margin-top:6px;margin-left:24px">
+          <select id="ruozhi-blocked-action" style="${is}">
+            <option value="fold" ${sel(config.blockedByUserAction, "fold")} style="${opt}">只折叠并标记</option>
+            <option value="blacklist" ${sel(config.blockedByUserAction, "blacklist")} style="${opt}">加入本地黑名单</option>
+            <option value="blacklist_sync" ${sel(config.blockedByUserAction, "blacklist_sync")} style="${opt}">本地黑名单并同步 B 站</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <label style="${chkRow}">
+          <input id="ruozhi-check-restriction" type="checkbox" ${cb(config.checkCommentRestriction)} style="accent-color:${COLOR.accent}">
+          检测「对方限制/关闭了评论区」
+        </label>
+        <div style="margin-top:6px;margin-left:24px">
+          <select id="ruozhi-restriction-action" style="${is}">
+            <option value="fold" ${sel(config.commentRestrictionAction, "fold")} style="${opt}">只折叠并标记</option>
+            <option value="blacklist" ${sel(config.commentRestrictionAction, "blacklist")} style="${opt}">加入本地黑名单</option>
+            <option value="blacklist_sync" ${sel(config.commentRestrictionAction, "blacklist_sync")} style="${opt}">本地黑名单并同步 B 站</option>
+          </select>
+        </div>
+      </div>
+      <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">「限制评论」读最近一条动态的 reply config.read_only；该用户没有动态时暂不检测。调试：<code>__ruozhi_relation_probe(UID)</code></div>
+    </div>
+
         <!-- B站黑名单同步 -->
     <div style="${cardStyle}">
       <div style="${secLabel}">B站黑名单同步</div>
@@ -1165,6 +1198,18 @@ function bindPanelEvents(
                 .split("\n")
                 .map((s) => s.trim())
                 .filter(Boolean),
+        checkBlockedByUser:
+            (root.querySelector("#ruozhi-check-blocked") as HTMLInputElement)
+                ?.checked ?? false,
+        checkCommentRestriction:
+            (root.querySelector("#ruozhi-check-restriction") as HTMLInputElement)
+                ?.checked ?? false,
+        blockedByUserAction:
+            ((root.querySelector("#ruozhi-blocked-action") as HTMLSelectElement)
+                ?.value as FilterConfig["blockedByUserAction"]) ?? "fold",
+        commentRestrictionAction:
+            ((root.querySelector("#ruozhi-restriction-action") as HTMLSelectElement)
+                ?.value as FilterConfig["commentRestrictionAction"]) ?? "fold",
       };
       saveConfig(newConfig);
       onConfigChange(newConfig);

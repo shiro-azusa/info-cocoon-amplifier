@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信息茧房放大器 - B站降智评论过滤器
 // @namespace    ruozhi-filter
-// @version      0.6.11
+// @version      0.6.12
 // @author       ruozhi-filter
 // @description  AI驱动：自动识别并折叠B站评论区中的降智/引战言论
 // @license      MIT
@@ -158,7 +158,11 @@ JSON 输出严格规则（必须严格遵守）：
     dynamicKeywords: [],
     dynamicHitAction: "fold",
     dynamicCheckComments: false,
-    dynamicCommentKeywords: []
+    dynamicCommentKeywords: [],
+    checkBlockedByUser: false,
+    checkCommentRestriction: false,
+    blockedByUserAction: "fold",
+    commentRestrictionAction: "fold"
   };
   const STORAGE_KEY = "ruozhi-log";
   const LIMIT = 300;
@@ -2965,7 +2969,9 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     const effCommentKeywords = commentKeywords.length > 0 ? commentKeywords : textKeywords;
     const hasText = cfg.enableDynamicKeyword && textKeywords.length > 0;
     const hasComment = cfg.dynamicCheckComments && effCommentKeywords.length > 0;
-    if (!hasText && !hasComment) return;
+    const hasBlocked = cfg.checkBlockedByUser === true;
+    const hasRestriction = cfg.checkCommentRestriction === true;
+    if (!hasText && !hasComment && !hasBlocked && !hasRestriction) return;
     if (queued.has(mid)) return;
     if (readCache(mid)) return;
     if (!takeSessionSlot()) {
@@ -3007,10 +3013,16 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     if (!force) {
       const cached = readCache(mid);
       if (cached) {
-        if (cached.status === "hit" && cached.keyword) {
+        if (cached.status === "hit") {
           return {
             status: "hit",
-            hit: { mid, keyword: cached.keyword, excerpt: cached.excerpt ?? "" },
+            hit: {
+              mid,
+              kind: cached.kind ?? "keyword",
+              keyword: cached.kind === "keyword" ? cached.label : void 0,
+              label: cached.label ?? "命中关键词",
+              excerpt: cached.excerpt ?? ""
+            },
             count: 0,
             sample: []
           };
@@ -3022,20 +3034,31 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     const textKeywords = (cfg.dynamicKeywords ?? []).filter((k) => k && k.trim());
     const commentKeywords = (cfg.dynamicCommentKeywords ?? []).filter((k) => k && k.trim());
     const effCommentKeywords = commentKeywords.length > 0 ? commentKeywords : textKeywords;
-    let items;
-    try {
-      items = await fetchDynamics(mid, cfg.dynamicCheckComments === true);
-    } catch (e) {
-      return {
-        status: "failed",
-        error: e instanceof Error ? e.message : String(e),
-        count: 0,
-        sample: []
-      };
+    const needItems = cfg.enableDynamicKeyword && textKeywords.length > 0 || cfg.dynamicCheckComments && effCommentKeywords.length > 0 || cfg.checkCommentRestriction;
+    let items = [];
+    let fetchError = null;
+    if (needItems) {
+      try {
+        items = await fetchDynamics(mid, cfg.dynamicCheckComments === true);
+      } catch (e) {
+        fetchError = e instanceof Error ? e.message : String(e);
+      }
     }
     const allTexts = items.flatMap((it) => it.texts);
-    let matched = cfg.enableDynamicKeyword && textKeywords.length > 0 ? matchKeywords(allTexts, textKeywords) : null;
-    if (!matched && cfg.dynamicCheckComments && effCommentKeywords.length > 0) {
+    let hit = null;
+    if (cfg.enableDynamicKeyword && textKeywords.length > 0) {
+      const m = matchKeywords(allTexts, textKeywords);
+      if (m) {
+        hit = {
+          mid,
+          kind: "keyword",
+          keyword: m.keyword,
+          label: `命中「${m.keyword}」`,
+          excerpt: m.excerpt
+        };
+      }
+    }
+    if (!hit && cfg.dynamicCheckComments && effCommentKeywords.length > 0) {
       for (const item of items.slice(0, COMMENT_DYNAMIC_LIMIT)) {
         let commentTexts;
         try {
@@ -3045,30 +3068,103 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
           continue;
         }
         if (commentTexts.length === 0) continue;
-        const hit = matchKeywords(commentTexts, effCommentKeywords);
-        if (hit) {
-          matched = { keyword: hit.keyword, excerpt: `[评论] ${hit.excerpt}` };
+        const m = matchKeywords(commentTexts, effCommentKeywords);
+        if (m) {
+          hit = {
+            mid,
+            kind: "keyword",
+            keyword: m.keyword,
+            label: `评论区命中「${m.keyword}」`,
+            excerpt: m.excerpt
+          };
           break;
         }
         await sleep(400);
       }
     }
-    if (matched) {
+    if (!hit && cfg.checkBlockedByUser) {
+      try {
+        if (await isBlockedByUser(mid)) {
+          hit = {
+            mid,
+            kind: "blocked_by_user",
+            label: "对方已拉黑你",
+            excerpt: "be_relation.attribute=128"
+          };
+        }
+      } catch (e) {
+        warn(TAG$4, `关系检查失败 UID ${mid}:`, e);
+      }
+    }
+    if (!hit && cfg.checkCommentRestriction && items.length > 0) {
+      try {
+        if (await isCommentRestricted(items[0])) {
+          hit = {
+            mid,
+            kind: "comment_restriction",
+            label: "对方限制了评论区",
+            excerpt: `动态 ${items[0].dynamicId} config.read_only=true`
+          };
+        }
+      } catch (e) {
+        warn(TAG$4, `评论权限检查失败 UID ${mid}:`, e);
+      }
+    }
+    if (hit) {
       writeCache(mid, {
         ts: Date.now(),
         status: "hit",
-        keyword: matched.keyword,
-        excerpt: matched.excerpt
+        kind: hit.kind,
+        label: hit.label,
+        excerpt: hit.excerpt
       });
-      return {
-        status: "hit",
-        hit: { mid, keyword: matched.keyword, excerpt: matched.excerpt },
-        count: allTexts.length,
-        sample: allTexts.slice(0, 3)
-      };
+      return { status: "hit", hit, count: allTexts.length, sample: allTexts.slice(0, 3) };
+    }
+    if (fetchError && items.length === 0) {
+      return { status: "failed", error: fetchError, count: 0, sample: [] };
     }
     writeCache(mid, { ts: Date.now(), status: "clean" });
     return { status: "clean", count: allTexts.length, sample: allTexts.slice(0, 3) };
+  }
+  async function isBlockedByUser(mid) {
+    var _a, _b;
+    const url = `https://api.bilibili.com/x/space/acc/relation?mid=${mid}`;
+    const res = await gmFetch(url, {
+      headers: { Referer: `https://space.bilibili.com/${mid}` }
+    });
+    const json = await res.json();
+    if ((json == null ? void 0 : json.code) !== 0) return false;
+    const attr = (_b = (_a = json == null ? void 0 : json.data) == null ? void 0 : _a.be_relation) == null ? void 0 : _b.attribute;
+    return typeof attr === "number" && (attr & 128) !== 0;
+  }
+  async function isCommentRestricted(item) {
+    var _a;
+    const attempts = [];
+    if (item.commentType && item.commentOid) {
+      attempts.push({ type: item.commentType, oid: item.commentOid });
+    }
+    if (item.dynamicId) {
+      attempts.push({ type: "11", oid: item.dynamicId });
+      attempts.push({ type: "17", oid: item.dynamicId });
+    }
+    const tried = /* @__PURE__ */ new Set();
+    for (const { type, oid } of attempts) {
+      const key = `${type}:${oid}`;
+      if (tried.has(key) || !oid) continue;
+      tried.add(key);
+      const url = `https://api.bilibili.com/x/v2/reply?type=${type}&oid=${oid}&pn=1&ps=1`;
+      try {
+        const res = await gmFetch(url, {
+          headers: { Referer: "https://t.bilibili.com/" }
+        });
+        const json = await res.json();
+        if ((json == null ? void 0 : json.code) === 0 && ((_a = json == null ? void 0 : json.data) == null ? void 0 : _a.config)) {
+          return json.data.config.read_only === true;
+        }
+      } catch {
+      }
+    }
+    return false;
   }
   async function checkUserDynamicsNow(mid) {
     try {
@@ -3109,16 +3205,12 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       }
     };
     await dump(
-      "x/relation",
-      `https://api.bilibili.com/x/relation?fid=${mid}`
+      "x/space/acc/relation",
+      `https://api.bilibili.com/x/space/acc/relation?mid=${mid}`
     );
     await dump(
       "x/relation/stat",
       `https://api.bilibili.com/x/relation/stat?vmid=${mid}`
-    );
-    await dump(
-      "x/space/acc/info",
-      `https://api.bilibili.com/x/space/acc/info?mid=${mid}`
     );
     console.groupEnd();
   }
@@ -3422,7 +3514,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         if (dynHit) {
           scannedRpids.add(info.rpid);
           found++;
-          const reason = `[动态] 命中「${dynHit.keyword}」`;
+          const reason = `[动态检测] ${dynHit.label}`;
           if (config.foldMode === "none")
             hideEl(info.el, {
               mid: info.mid,
@@ -3627,14 +3719,15 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       return rows;
     };
     uw.__ruozhi_dynamic = async (mid) => {
-      var _a, _b;
+      var _a, _b, _c;
       const res = await checkUserDynamicsNow(mid);
       console.table({
         status: res.status,
         error: res.error ?? "",
         count: res.count,
-        keyword: ((_a = res.hit) == null ? void 0 : _a.keyword) ?? "",
-        excerpt: ((_b = res.hit) == null ? void 0 : _b.excerpt) ?? ""
+        kind: ((_a = res.hit) == null ? void 0 : _a.kind) ?? "",
+        label: ((_b = res.hit) == null ? void 0 : _b.label) ?? "",
+        excerpt: ((_c = res.hit) == null ? void 0 : _c.excerpt) ?? ""
       });
       if (res.sample.length) console.log("动态文案样本:", res.sample);
       return res;
@@ -3643,12 +3736,9 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
     uw.__ruozhi_relation_probe = (mid) => probeRelation(mid);
     uw.__ruozhi_comment_perm_probe = (mid) => probeCommentPermission(mid);
     setDynamicHitHandler(async (hit) => {
-      dynamicHitMids.set(hit.mid, {
-        keyword: hit.keyword,
-        excerpt: hit.excerpt
-      });
+      dynamicHitMids.set(hit.mid, { label: hit.label });
       const config = getConfig();
-      const action = config.dynamicHitAction ?? "fold";
+      const action = hit.kind === "keyword" ? config.dynamicHitAction ?? "fold" : hit.kind === "blocked_by_user" ? config.blockedByUserAction ?? "fold" : config.commentRestrictionAction ?? "fold";
       if (action !== "fold") {
         const meta = commentMetaByMid.get(hit.mid);
         if (meta && !isBlacklistedSync(hit.mid, meta.uname)) {
@@ -3657,7 +3747,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
             uname: meta.uname,
             rpid: 0,
             message: hit.excerpt,
-            reason: `[动态关键词] 命中「${hit.keyword}」`,
+            reason: `[动态检测] ${hit.label}`,
             videoTitle: currentContext.videoTitle,
             videoUrl: window.location.href,
             timestamp: Date.now(),
@@ -3672,7 +3762,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       }
       log(
         TAG$3,
-        `动态命中: UID ${hit.mid} 关键词「${hit.keyword}」行动=${action}`
+        `作者检测命中: UID ${hit.mid} ${hit.label} 行动=${action}`
       );
       scanPage();
     });
@@ -4299,6 +4389,39 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">每页最多检查 10 个新作者（开启评论区检查后降为 3 个），串行请求间隔 600ms，结果缓存 24 小时。手动验证单个用户：控制台执行 <code>__ruozhi_dynamic(UID)</code>，探测评论区路由执行 <code>__ruozhi_dynamic_probe(UID)</code></div>
     </div>
 
+    <!-- 作者状态检测 -->
+    <div style="${cardStyle}">
+      <div style="${secLabel}">作者状态检测 [测试版]</div>
+      <div style="font-size:12px;color:${COLOR.muted};margin-bottom:10px">检查评论作者是否拉黑了你、或其动态评论区被限制。默认关闭。</div>
+      <div style="margin-bottom:10px">
+        <label style="${chkRow}">
+          <input id="ruozhi-check-blocked" type="checkbox" ${cb(config.checkBlockedByUser)} style="accent-color:${COLOR.accent}">
+          检测「对方拉黑了你」
+        </label>
+        <div style="margin-top:6px;margin-left:24px">
+          <select id="ruozhi-blocked-action" style="${is}">
+            <option value="fold" ${sel(config.blockedByUserAction, "fold")} style="${opt}">只折叠并标记</option>
+            <option value="blacklist" ${sel(config.blockedByUserAction, "blacklist")} style="${opt}">加入本地黑名单</option>
+            <option value="blacklist_sync" ${sel(config.blockedByUserAction, "blacklist_sync")} style="${opt}">本地黑名单并同步 B 站</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <label style="${chkRow}">
+          <input id="ruozhi-check-restriction" type="checkbox" ${cb(config.checkCommentRestriction)} style="accent-color:${COLOR.accent}">
+          检测「对方限制/关闭了评论区」
+        </label>
+        <div style="margin-top:6px;margin-left:24px">
+          <select id="ruozhi-restriction-action" style="${is}">
+            <option value="fold" ${sel(config.commentRestrictionAction, "fold")} style="${opt}">只折叠并标记</option>
+            <option value="blacklist" ${sel(config.commentRestrictionAction, "blacklist")} style="${opt}">加入本地黑名单</option>
+            <option value="blacklist_sync" ${sel(config.commentRestrictionAction, "blacklist_sync")} style="${opt}">本地黑名单并同步 B 站</option>
+          </select>
+        </div>
+      </div>
+      <div style="font-size:11px;color:${COLOR.muted};margin-top:8px">「限制评论」读最近一条动态的 reply config.read_only；该用户没有动态时暂不检测。调试：<code>__ruozhi_relation_probe(UID)</code></div>
+    </div>
+
         <!-- B站黑名单同步 -->
     <div style="${cardStyle}">
       <div style="${secLabel}">B站黑名单同步</div>
@@ -4513,7 +4636,7 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
       exportLogsToClipboard();
     });
     (_e = root.querySelector("#ruozhi-save")) == null ? void 0 : _e.addEventListener("click", () => {
-      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p2, _q2, _r2, _s, _t, _u, _v, _w, _x, _y, _z, _A, _B, _C, _D, _E, _F;
+      var _a2, _b2, _c2, _d2, _e2, _f2, _g2, _h2, _i2, _j2, _k2, _l2, _m2, _n2, _o2, _p2, _q2, _r2, _s, _t, _u, _v, _w, _x, _y, _z, _A, _B, _C, _D, _E, _F, _G, _H, _I, _J;
       let storedConfig = {};
       try {
         storedConfig = JSON.parse(GM_getValue("ruozhi-config", "{}"));
@@ -4567,7 +4690,11 @@ ${hasProfile ? "重要：以上用户画像优先级高于基础规则。当规�
         dynamicKeywords: (((_C = root.querySelector("#ruozhi-dyn-keywords")) == null ? void 0 : _C.value) ?? "").split("\n").map((s) => s.trim()).filter(Boolean),
         dynamicHitAction: ((_D = root.querySelector("#ruozhi-dyn-action")) == null ? void 0 : _D.value) ?? "fold",
         dynamicCheckComments: ((_E = root.querySelector("#ruozhi-dyn-comments")) == null ? void 0 : _E.checked) ?? false,
-        dynamicCommentKeywords: (((_F = root.querySelector("#ruozhi-dyn-comment-keywords")) == null ? void 0 : _F.value) ?? "").split("\n").map((s) => s.trim()).filter(Boolean)
+        dynamicCommentKeywords: (((_F = root.querySelector("#ruozhi-dyn-comment-keywords")) == null ? void 0 : _F.value) ?? "").split("\n").map((s) => s.trim()).filter(Boolean),
+        checkBlockedByUser: ((_G = root.querySelector("#ruozhi-check-blocked")) == null ? void 0 : _G.checked) ?? false,
+        checkCommentRestriction: ((_H = root.querySelector("#ruozhi-check-restriction")) == null ? void 0 : _H.checked) ?? false,
+        blockedByUserAction: ((_I = root.querySelector("#ruozhi-blocked-action")) == null ? void 0 : _I.value) ?? "fold",
+        commentRestrictionAction: ((_J = root.querySelector("#ruozhi-restriction-action")) == null ? void 0 : _J.value) ?? "fold"
       };
       saveConfig(newConfig);
       onConfigChange(newConfig);
